@@ -29,10 +29,15 @@ std::vector<BackupApp> ParseBackupSpec(std::wstring_view spec);
 bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key);
 
 // Both return an empty string on success, otherwise an error key for the UI.
-std::wstring BackupSettings(const std::vector<BackupApp>& apps, const std::filesystem::path& zip, std::vector<std::wstring>& saved);
-// before() runs ahead of restoring each app (to close it), after() once it is done.
+// installed: the AppIds of the apps installed now, kept in the archive so a
+// restore on another PC can install them too.
+std::wstring BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed,
+                            const std::filesystem::path& zip, std::vector<std::wstring>& saved);
+// before() runs ahead of restoring each app (to close it), after() once it is
+// done. installed: the AppIds the archive lists (none in older backups).
 std::wstring RestoreSettings(const std::filesystem::path& zip, const std::vector<BackupApp>& apps,
                              const std::function<void(const BackupApp&)>& before,
-                             const std::function<void(const BackupApp&)>& after, std::vector<std::wstring>& restored);
+                             const std::function<void(const BackupApp&)>& after, std::vector<std::wstring>& restored,
+                             std::vector<std::wstring>& installed);
 
 }  // namespace vitool

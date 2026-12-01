@@ -47,6 +47,11 @@ const state = {
   hidden: false,   // started hidden by Windows
   group: false,    // groups the icons of the apps inside its own
   backupMessage: null,
+  sizes: {},       // appId -> bytes on disk, null while asked
+  homeScroll: 0,   // where the list was when an app was opened
+  quiet: {},       // appId -> true: updated in the background, without questions
+  quietDone: [],   // names of the apps updated in the background, for the notification
+  skipped: new Set(), // appId@version left for later because the app was open
 };
 
 const $ = (id) => document.getElementById(id);
@@ -105,6 +110,7 @@ async function onHostMessage(message) {
       if (state.view === 'settings') renderSettings();
       scheduleChecks();
       maybeAutoUpdate();
+      maybeShowWhatsNew();
       break;
     case 'state': {
       // Asked again on every focus: redraw only when something changed.
@@ -114,6 +120,7 @@ async function onHostMessage(message) {
       if (changed) render();
       reportUpdates();
       maybeAutoUpdate();
+      maybeBackgroundUpdate();
       break;
     }
     case 'progress':
@@ -124,7 +131,17 @@ async function onHostMessage(message) {
     case 'running': {
       delete state.busy[message.appId];
       const app = appById(message.appId);
-      if (app) askToCloseApp(app, message.action);
+      if (app && state.quiet[app.appId]) {
+        // Updated in the background: never close an app someone is using.
+        // It waits for the next check, and its notification goes out as usual.
+        delete state.quiet[app.appId];
+        state.skipped.add(`${app.appId}@${app.version}`);
+        runQueue();
+        reportUpdates();
+        notifyQuietUpdates();
+      } else if (app) {
+        askToCloseApp(app, message.action);
+      }
       render();
       break;
     }
@@ -132,10 +149,17 @@ async function onHostMessage(message) {
       delete state.busy[message.appId];
       if (message.error === 'checksum' && message.appId !== 'hub' && await retriedWithNewCatalog(message.appId)) break;
       if (message.error && message.error !== 'cancelled') state.errors[message.appId] = message.error;
+      delete state.sizes[message.appId];
+      if (state.quiet[message.appId]) {
+        delete state.quiet[message.appId];
+        const app = appById(message.appId);
+        if (!message.error && app) state.quietDone.push(app.name);
+      }
       // The progress bar goes now, even when the installed list stays the same.
       render();
       refreshInstalled();
       runQueue();
+      notifyQuietUpdates();
       break;
     case 'startup':
       state.startup = message.enabled === '1';
@@ -151,10 +175,19 @@ async function onHostMessage(message) {
       if (message.cancelled === '1') state.backupMessage = null;
       else if (message.error) state.backupMessage = { error: true, text: errorText(message.error) };
       else {
-        const names = message.apps.split(',').map((repo) => (appByRepo(repo) || { name: repo }).name).join(', ');
-        state.backupMessage = { error: false, text: t(message.type === 'backupDone' ? 'backupDone' : 'restoreDone', { apps: names }) };
+        const names = message.apps.split(',').filter(Boolean).map((repo) => (appByRepo(repo) || { name: repo }).name).join(', ');
+        const backup = message.type === 'backupDone';
+        state.backupMessage = names ? { error: false, text: t(backup ? 'backupDone' : 'restoreDone', { apps: names }) }
+          : backup ? { error: false, text: t('backupListOnly') } : null;
+        if (!backup) offerBackupInstalls(message.installed || '');
       }
       renderSettings();
+      break;
+    case 'size':
+      state.sizes[message.appId] = Number(message.bytes);
+      document.querySelectorAll(`[data-size="${CSS.escape(message.appId)}"]`).forEach((node) => {
+        node.textContent = t('onDisk', { size: formatSize(state.sizes[message.appId]) });
+      });
       break;
     case 'checkUpdates':
       loadCatalog();
@@ -277,7 +310,7 @@ function toApp(repo, manifest, release, extra = {}) {
 function toHubLatest(release) {
   if (!release) return null;
   const latest = toRelease(release, 'VitoolBoxSetup.exe');
-  return { version: latest.version, url: latest.url, asset: latest.asset };
+  return { version: latest.version, url: latest.url, asset: latest.asset, notesHtml: latest.notesHtml };
 }
 
 async function loadApp(repo) {
@@ -301,7 +334,7 @@ async function loadApp(repo) {
 
 async function fetchHubRelease() {
   try {
-    return toHubLatest(await getJson(`${API}/repos/${OWNER}/${HUB_REPO}/releases/latest`));
+    return toHubLatest(await getJson(`${API}/repos/${OWNER}/${HUB_REPO}/releases/latest`, 'application/vnd.github.html+json'));
   } catch {
     return null;  // No release of the hub yet, or GitHub unreachable.
   }
@@ -372,7 +405,7 @@ function writeJson(key, value) {
 }
 
 function readSettings() {
-  return { autoUpdate: false, notify: true, language: 'auto', sort: 'name', ...readJson(SETTINGS_KEY, {}) };
+  return { autoUpdate: false, bgUpdate: false, notify: true, language: 'auto', sort: 'name', ...readJson(SETTINGS_KEY, {}) };
 }
 
 function writeSettings() {
@@ -413,6 +446,8 @@ async function loadCatalog() {
     if (!cached) render();
   } finally {
     $('refresh').classList.remove('spinning');
+    state.catalogTried = true;
+    maybeShowWhatsNew();
   }
 }
 
@@ -615,6 +650,31 @@ function selfUpdate() {
   renderBanner();
 }
 
+// After Vitool Box updates itself, its release notes are shown once. A first
+// install shows nothing; someone who used an older version without this (it
+// has a saved catalog) does get them.
+const SEEN_KEY = 'vitool.seenVersion.v1';
+const usedBefore = localStorage.getItem(CACHE_KEY) !== null;
+
+function maybeShowWhatsNew() {
+  if (!state.hubVersion || !state.catalogTried || document.hidden || state.hidden || !$('dialog').hidden) return;
+  const seen = readJson(SEEN_KEY, usedBefore ? '0' : null);
+  writeJson(SEEN_KEY, state.hubVersion);
+  if (!seen || compareVersions(state.hubVersion, seen) <= 0) return;
+  const latest = state.hubLatest;
+  const notes = latest && latest.version === state.hubVersion ? latest.notesHtml : '';
+  const hubRepo = { repo: HUB_REPO, branch: 'main', homepage: `https://github.com/${OWNER}/${HUB_REPO}` };
+  const releaseUrl = `https://github.com/${OWNER}/${HUB_REPO}/releases/tag/v${state.hubVersion}`;
+  const title = t('whatsNewTitle', { v: state.hubVersion });
+  if (notes) {
+    const link = el('p', {}, el('a', { href: releaseUrl }, t('viewOnGitHub')));
+    confirmDialog(title, '', t('gotIt'), () => {}, false, null, { html: sanitize(notes, hubRepo) + link.outerHTML, noCancel: true });
+  } else {
+    confirmDialog(title, t('whatsNewText'), t('viewOnGitHub'), () => send({ type: 'openUrl', url: releaseUrl }), false, null,
+      { cancelLabel: t('close') });
+  }
+}
+
 function updatableApps() {
   return state.apps.filter((app) => statusOf(app) === 'update' && app.asset && !state.busy[app.appId]);
 }
@@ -675,15 +735,35 @@ function installSelected() {
   enqueue(apps);
 }
 
-function confirmDialog(title, text, okLabel, onOk, danger, onCancel) {
+// extra: html (release notes shown under the text), cancelLabel and noCancel
+// (only the OK button; Escape still closes it).
+function confirmDialog(title, text, okLabel, onOk, danger, onCancel, extra = {}) {
+  // Focus goes back where it was once the dialog closes.
+  const opener = $('dialog').hidden ? document.activeElement : null;
   $('dialog-title').textContent = title;
   $('dialog-text').textContent = text;
+  $('dialog-text').hidden = !text;
+  const notes = $('dialog-notes');
+  notes.innerHTML = extra.html || '';
+  notes.hidden = !extra.html;
+  notes.querySelectorAll('a[href]').forEach((link) => link.addEventListener('click', (event) => {
+    event.preventDefault();
+    send({ type: 'openUrl', url: link.href });
+  }));
+  $('dialog').querySelector('.dialog').classList.toggle('wide', Boolean(extra.html));
+  $('dialog-cancel').textContent = extra.cancelLabel || t('cancel');
+  $('dialog-cancel').hidden = Boolean(extra.noCancel);
   $('dialog-ok').textContent = okLabel;
   $('dialog-ok').className = `button ${danger ? 'danger' : 'primary'}`;
   $('dialog').hidden = false;
+  notes.scrollTop = 0;
   $('dialog-ok').focus();
   // A queue waits while a question is open.
-  const close = () => { $('dialog').hidden = true; setTimeout(runQueue); };
+  const close = () => {
+    $('dialog').hidden = true;
+    if (opener && opener.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+    setTimeout(runQueue);
+  };
   $('dialog-ok').onclick = () => { close(); onOk(); };
   $('dialog-cancel').onclick = () => { close(); if (onCancel) onCancel(); };
 }
@@ -705,7 +785,7 @@ function reportUpdates() {
   if (!document.hidden && !state.hidden) return;
 
   const notified = readJson(NOTIFIED_KEY, []);
-  const fresh = apps.filter((app) => !notified.includes(`${app.appId}@${app.version}`));
+  const fresh = apps.filter((app) => !notified.includes(`${app.appId}@${app.version}`) && !willUpdateQuietly(app));
   if (!fresh.length) return;
   writeJson(NOTIFIED_KEY, [...notified, ...fresh.map((app) => `${app.appId}@${app.version}`)].slice(-200));
   if (fresh.length === 1) {
@@ -713,6 +793,35 @@ function reportUpdates() {
   } else {
     send({ type: 'notify', title: t('notifyManyTitle', { n: fresh.length }), text: t('notifyManyText', { names: fresh.map((app) => app.name).join(', ') }) });
   }
+}
+
+// "Install updates in the background": while Vitool Box waits in the
+// notification area, updates go in without asking. Apps that are open are
+// left alone (they get the usual notification instead).
+function backgroundUpdates() {
+  return state.settings.bgUpdate && state.startup && (document.hidden || state.hidden);
+}
+
+function willUpdateQuietly(app) {
+  return backgroundUpdates() && !state.skipped.has(`${app.appId}@${app.version}`);
+}
+
+function maybeBackgroundUpdate() {
+  if (!backgroundUpdates() || !state.catalogReady || !state.stateReady) return;
+  if (Object.keys(state.busy).length || state.queue.length) return;
+  const apps = updatableApps().filter(willUpdateQuietly);
+  if (!apps.length) return;
+  for (const app of apps) state.quiet[app.appId] = true;
+  enqueue(apps);
+}
+
+// One notification once a background batch is over.
+function notifyQuietUpdates() {
+  if (!state.quietDone.length || Object.keys(state.quiet).length || Object.keys(state.busy).length || state.queue.length) return;
+  const names = state.quietDone.join(', ');
+  const count = state.quietDone.length;
+  state.quietDone = [];
+  if (state.settings.notify) send({ type: 'notify', title: t('bgUpdatedTitle', { n: count }), text: names });
 }
 
 let checkTimer = null;
@@ -817,9 +926,20 @@ function renderCategories() {
 function renderGrid() {
   const grid = $('grid');
   grid.classList.toggle('selecting', state.selecting);
+  const openCard = (app) => (state.selecting ? toggleSelection(app) : showDetail(app.repo));
   grid.replaceChildren(...visibleApps().map((app) => el('article', {
     class: `card${state.selected.has(app.appId) ? ' selected' : ''}`,
-    onclick: () => (state.selecting ? toggleSelection(app) : showDetail(app.repo)),
+    tabindex: '0',
+    'data-repo': app.repo,
+    'aria-label': app.name,
+    onclick: () => openCard(app),
+    // Reachable with Tab and opened with Enter or Space, like a button.
+    onkeydown: (event) => {
+      if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+      event.preventDefault();
+      openCard(app);
+      if (state.selecting) grid.querySelector(`[data-repo="${CSS.escape(app.repo)}"]`)?.focus();
+    },
   },
   el('div', { class: 'card-head' }, appIcon(app),
     el('div', {}, el('h3', {}, app.name, isNew(app) ? el('span', { class: 'badge' }, t('new')) : null,
@@ -941,6 +1061,17 @@ function versionsView(app) {
   }));
 }
 
+// The space the installed app takes, asked of the host once and filled in when
+// it answers.
+function sizeView(app) {
+  const bytes = state.sizes[app.appId];
+  if (bytes === undefined) {
+    state.sizes[app.appId] = null;
+    send({ type: 'size', appId: app.appId });
+  }
+  return el('span', { 'data-size': app.appId }, typeof bytes === 'number' ? t('onDisk', { size: formatSize(bytes) }) : '');
+}
+
 function renderDetail() {
   const app = appByRepo(state.current);
   const detail = $('detail');
@@ -954,7 +1085,8 @@ function renderDetail() {
     installed && installed.version !== app.version ? el('span', {}, t('installedVersion', { v: installed.version })) : null,
     el('span', {}, t('updated', { d: formatDate(app.updatedAt) })),
     app.asset ? el('span', {}, formatSize(app.asset.size)) : null,
-    el('span', {}, categoryName(app.category)));
+    el('span', {}, categoryName(app.category)),
+    installed ? sizeView(app) : null);
 
   const tabNames = { about: t('about'), notes: t('notes', { v: app.version }), versions: t('versions') };
   const tabs = el('div', { class: 'tabs' }, Object.entries(tabNames).map(([tab, label]) => el('button', {
@@ -1117,6 +1249,11 @@ function renderSettings() {
       writeSettings();
       renderSettings();
     })),
+    settingRow('bg-update', t('bgUpdate'), t('bgUpdateText'), settingSwitch('bg-update', state.settings.bgUpdate && state.startup, !state.startup, () => {
+      state.settings.bgUpdate = !state.settings.bgUpdate;
+      writeSettings();
+      renderSettings();
+    })),
     settingRow('auto-update', t('autoUpdate'), t('autoUpdateText'), settingSwitch('auto-update', state.settings.autoUpdate, false, () => {
       state.settings.autoUpdate = !state.settings.autoUpdate;
       writeSettings();
@@ -1151,7 +1288,18 @@ function openFeedback(appName) {
 function startBackup() {
   state.backupMessage = { working: true };
   renderSettings();
-  send({ type: 'backup', spec: backupSpec() });
+  send({ type: 'backup', spec: backupSpec(), installed: Object.keys(state.installed).join(',') });
+}
+
+// A backup lists the apps that were installed when it was made: offer to
+// install the ones missing here (e.g. on a new PC). Their settings are already
+// in place, so they start just as they were.
+function offerBackupInstalls(ids) {
+  const listed = ids.split(',').filter(Boolean);
+  const missing = state.apps.filter((app) => listed.includes(app.appId) && !state.installed[app.appId] && app.asset);
+  if (!missing.length) return;
+  confirmDialog(t('restoreInstallTitle', { n: missing.length }), t('restoreInstallText', { apps: missing.map((app) => app.name).join(', ') }),
+    t('install'), () => enqueue(missing), false);
 }
 
 function startRestore() {
@@ -1177,6 +1325,9 @@ function fadeIn(node) {
 }
 
 function setView(view) {
+  const main = document.querySelector('main');
+  // Back from an app, the list is where it was left.
+  if (state.view === 'home') state.homeScroll = main.scrollTop;
   state.view = view;
   $('home').hidden = view !== 'home';
   $('detail').hidden = view !== 'detail';
@@ -1184,8 +1335,8 @@ function setView(view) {
   $('back').hidden = view === 'home';
   $('search').hidden = view !== 'home';
   $('open-settings').hidden = view === 'settings';
-  document.querySelector('main').scrollTop = 0;
   render();
+  main.scrollTop = view === 'home' ? state.homeScroll : 0;
   fadeIn($(view));
 }
 
@@ -1198,8 +1349,11 @@ function showDetail(repo) {
 }
 
 function showHome() {
+  const from = state.current;
   state.current = null;
   setView('home');
+  // Keyboard users carry on from the app they opened.
+  if (from) $('grid').querySelector(`[data-repo="${CSS.escape(from)}"]`)?.focus({ preventScroll: true });
 }
 
 function openLightbox(src) {
@@ -1244,6 +1398,15 @@ document.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('clic
   fadeIn($('grid'));
 }));
 document.addEventListener('keydown', (event) => {
+  // Tab stays inside an open dialog.
+  if (event.key === 'Tab' && !$('dialog').hidden) {
+    const focusable = [...$('dialog').querySelectorAll('button, a[href]')].filter((node) => !node.hidden);
+    const at = focusable.indexOf(document.activeElement);
+    const next = at < 0 ? 0 : (at + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+    event.preventDefault();
+    focusable[next].focus();
+    return;
+  }
   if (event.key !== 'Escape') return;
   if (!$('lightbox').hidden) $('lightbox').hidden = true;
   else if (!$('dialog').hidden) $('dialog-cancel').click();
@@ -1254,9 +1417,12 @@ document.addEventListener('keydown', (event) => {
 window.addEventListener('focus', () => { if (state.apps.length) refreshInstalled(); });
 // Shown for the first time after a hidden start: run what was held back.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !state.hidden) return;
+  if (document.hidden) return;
+  maybeShowWhatsNew();
+  if (!state.hidden) return;
   state.hidden = false;
   maybeAutoUpdate();
+  maybeShowWhatsNew();
 });
 
 send({ type: 'hello' });

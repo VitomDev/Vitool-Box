@@ -267,6 +267,7 @@ main { flex: 1; overflow-y: auto; padding: 20px 24px 32px; }
 .detail-head .tagline { margin: 4px 0 10px; color: var(--text-muted); }
 .detail-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .meta { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--text-muted); font-size: 13px; }
+.meta span:empty { display: none; }
 
 .actions { display: flex; flex-direction: column; align-items: stretch; gap: 8px; min-width: 170px; }
 .actions .busy { flex: none; gap: 6px; }
@@ -363,6 +364,10 @@ main { flex: 1; overflow-y: auto; padding: 20px 24px 32px; }
 .dialog h2 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
 .dialog p { margin: 0 0 20px; color: var(--text-muted); white-space: pre-line; }
 .dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.dialog.wide { width: min(560px, calc(100vw - 32px)); }
+.dialog-notes { max-height: min(50vh, 420px); overflow: auto; margin: 0 0 20px; padding-right: 6px; font-size: 13px; }
+.dialog-notes > :first-child { margin-top: 0; }
+.dialog-notes p { margin: 0 0 10px; }
 .lightbox { cursor: zoom-out; }
 .lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 8px; }
 

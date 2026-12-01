@@ -49,7 +49,7 @@ private:
     void StartSelfUpdateOperation(std::wstring url, std::string sha256, std::wstring fileName);
     void InstallSelfUpdate(const std::filesystem::path& setup);
     void FinishSelfUpdate(bool installed, const std::wstring& error);
-    void StartBackup(const std::string& spec, bool restore);
+    void StartBackup(const std::string& spec, const std::string& installedIds, bool restore);
 
     void SetTrayVisible(bool visible);
     void UpdateTrayIcon();

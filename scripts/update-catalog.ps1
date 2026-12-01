@@ -54,7 +54,8 @@ foreach ($repo in $search.items | Sort-Object name) {
     Write-Host "  $($repo.name) $($releases[0].tag_name)"
 }
 
-$hub = Get-GitHub "repos/$owner/$hubRepo/releases/latest" | ConvertFrom-Json
+# With body_html: the hub shows these notes once after updating itself.
+$hub = Get-GitHub "repos/$owner/$hubRepo/releases/latest" 'application/vnd.github.html+json' | ConvertFrom-Json
 $catalog = [ordered]@{
     version   = 1
     generated = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

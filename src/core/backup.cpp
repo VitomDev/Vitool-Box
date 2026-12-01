@@ -17,6 +17,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr wchar_t kMarker[] = L"vitool-backup.txt";
+// One AppId per line: the apps that were installed when the backup was made.
+constexpr wchar_t kInstalledList[] = L"installed-apps.txt";
 
 enum class Place { Roaming, Local, Registry };
 
@@ -161,9 +163,19 @@ bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key) {
     return header;
 }
 
-std::wstring BackupSettings(const std::vector<BackupApp>& apps, const fs::path& zip, std::vector<std::wstring>& saved) {
+std::wstring BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed, const fs::path& zip,
+                            std::vector<std::wstring>& saved) {
     const auto staging = FreshStaging();
     std::ofstream(staging / kMarker) << "Vitool Box settings backup\n";
+    bool anyInstalled = false;
+    {
+        std::ofstream list(staging / kInstalledList, std::ios::binary);
+        for (const auto& appId : installed) {
+            if (!IsValidAppId(appId)) continue;
+            list << WideToUtf8(appId) << "\n";
+            anyInstalled = true;
+        }
+    }
 
     for (const auto& app : apps) {
         bool any = false;
@@ -191,7 +203,7 @@ std::wstring BackupSettings(const std::vector<BackupApp>& apps, const fs::path& 
     }
 
     std::wstring error;
-    if (saved.empty()) {
+    if (saved.empty() && !anyInstalled) {
         error = L"nothingToBackup";
     } else {
         std::error_code ignored;
@@ -204,12 +216,22 @@ std::wstring BackupSettings(const std::vector<BackupApp>& apps, const fs::path& 
 }
 
 std::wstring RestoreSettings(const fs::path& zip, const std::vector<BackupApp>& apps, const std::function<void(const BackupApp&)>& before,
-                             const std::function<void(const BackupApp&)>& after, std::vector<std::wstring>& restored) {
+                             const std::function<void(const BackupApp&)>& after, std::vector<std::wstring>& restored,
+                             std::vector<std::wstring>& installed) {
     const auto staging = FreshStaging();
     std::error_code ignored;
     if (!RunTool(L"tar.exe", L"-x -f " + Quoted(zip) + L" -C " + Quoted(staging)) || !fs::exists(staging / kMarker, ignored)) {
         fs::remove_all(staging, ignored);
         return L"notABackup";
+    }
+    {
+        std::ifstream list(staging / kInstalledList, std::ios::binary);
+        std::string line;
+        while (std::getline(list, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            const auto appId = Utf8ToWide(line);
+            if (IsValidAppId(appId)) installed.push_back(appId);
+        }
     }
 
     for (const auto& app : apps) {
@@ -248,7 +270,7 @@ std::wstring RestoreSettings(const fs::path& zip, const std::vector<BackupApp>& 
         if (started && after) after(app);
     }
     fs::remove_all(staging, ignored);
-    return restored.empty() ? L"nothingRestored" : L"";
+    return restored.empty() && installed.empty() ? L"nothingRestored" : L"";
 }
 
 }  // namespace vitool

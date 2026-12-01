@@ -499,8 +499,17 @@ void HubWindow::OnWebMessage(const std::string& json) {
         if (installed && std::filesystem::is_directory(installed->location, ignored)) {
             ShellExecuteW(window_, L"open", installed->location.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
+    } else if (type == "size") {
+        // Walking the folder can take a moment: off the UI thread.
+        HWND window = window_;
+        std::thread([window, appId] {
+            const auto installed = FindInstalled(Utf8ToWide(appId));
+            if (!installed || installed->location.empty()) return;
+            PosterFor(window)(R"({"type":"size","appId":)" + JsonQuote(appId) + R"(,"bytes":")" +
+                              std::to_string(FolderSize(installed->location)) + "\"}");
+        }).detach();
     } else if (type == "backup" || type == "restore") {
-        StartBackup(Field(*message, "spec"), type == "restore");
+        StartBackup(Field(*message, "spec"), Field(*message, "installed"), type == "restore");
     } else if (type == "openUrl") {
         OpenInBrowser(Utf8ToWide(Field(*message, "url")));
     }
@@ -643,7 +652,7 @@ void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     }).detach();
 }
 
-void HubWindow::StartBackup(const std::string& spec, bool restore) {
+void HubWindow::StartBackup(const std::string& spec, const std::string& installedIds, bool restore) {
     const std::string type = restore ? "restoreDone" : "backupDone";
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -659,9 +668,19 @@ void HubWindow::StartBackup(const std::string& spec, bool restore) {
     std::thread([=] {
         const auto apps = ParseBackupSpec(Utf8ToWide(spec));
         std::vector<std::wstring> done;
+        std::vector<std::wstring> listed;
         std::wstring error;
         if (!restore) {
-            error = BackupSettings(apps, zip, done);
+            // "installed" is a comma-separated list of AppIds.
+            const auto ids = Utf8ToWide(installedIds);
+            for (size_t start = 0; start < ids.size();) {
+                auto end = ids.find(L',', start);
+                if (end == std::wstring::npos) end = ids.size();
+                listed.push_back(ids.substr(start, end - start));
+                start = end + 1;
+            }
+            error = BackupSettings(apps, listed, zip, done);
+            listed.clear();
         } else {
             // An open app would write its old settings back when it quits:
             // close it first and start it again afterwards.
@@ -677,9 +696,10 @@ void HubWindow::StartBackup(const std::string& spec, bool restore) {
                     const auto program = installed->location / app.exe;
                     ShellExecuteW(nullptr, L"open", program.c_str(), nullptr, installed->location.c_str(), SW_SHOWNORMAL);
                 },
-                done);
+                done, listed);
         }
-        PosterFor(window)(R"({"type":)" + JsonQuote(type) + R"(,"error":)" + JsonQuote(WideToUtf8(error)) + R"(,"apps":)" + JsonQuote(JoinUtf8(done)) + "}");
+        PosterFor(window)(R"({"type":)" + JsonQuote(type) + R"(,"error":)" + JsonQuote(WideToUtf8(error)) + R"(,"apps":)" +
+                          JsonQuote(JoinUtf8(done)) + R"(,"installed":)" + JsonQuote(JoinUtf8(listed)) + "}");
         PostMessageW(window, WM_APP_OPERATION_DONE, 0, 0);
     }).detach();
 }

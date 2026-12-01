@@ -6,6 +6,7 @@
 #include "core/download.h"
 #include "core/json.h"
 #include "core/packages.h"
+#include "core/paths.h"
 #include "core/text.h"
 
 #include <windows.h>
@@ -196,16 +197,20 @@ TEST(SettingsBackupRoundTrip) {
 
     const std::vector<BackupApp> apps{{L"TestApp", L"{00000000-0000-0000-0000-000000000000}", L"",
                                        {L"%LOCALAPPDATA%\\VitoolBox Backup Test", L"HKCU\\Software\\VitoolBox Backup Test"}}};
+    const std::vector<std::wstring> installedNow{L"{9E3B6A14-2C7D-4F58-B1A9-6D0E8F2C4B37}", L"not an AppId",
+                                                 L"{11111111-2222-3333-4444-555555555555}"};
     std::vector<std::wstring> saved;
-    CHECK(BackupSettings(apps, zip, saved).empty());
+    CHECK(BackupSettings(apps, installedNow, zip, saved).empty());
     CHECK(saved.size() == 1);
 
     RegDeleteTreeW(HKEY_CURRENT_USER, key);
     fs::remove_all(folder);
     int before = 0, after = 0;
     std::vector<std::wstring> restored;
-    CHECK(RestoreSettings(zip, apps, [&](const BackupApp&) { ++before; }, [&](const BackupApp&) { ++after; }, restored).empty());
+    std::vector<std::wstring> installedThen;
+    CHECK(RestoreSettings(zip, apps, [&](const BackupApp&) { ++before; }, [&](const BackupApp&) { ++after; }, restored, installedThen).empty());
     CHECK(restored.size() == 1 && before == 1 && after == 1);
+    CHECK(installedThen.size() == 2 && installedThen[0] == installedNow[0] && installedThen[1] == installedNow[2]);
 
     DWORD read = 0;
     DWORD size = sizeof(read);
@@ -215,7 +220,23 @@ TEST(SettingsBackupRoundTrip) {
     CHECK(text == "hello");
 
     std::vector<std::wstring> none;
-    CHECK(RestoreSettings(folder / L"sub" / L"notes.txt", apps, nullptr, nullptr, none) == L"notABackup");
+    std::vector<std::wstring> noneInstalled;
+    CHECK(RestoreSettings(folder / L"sub" / L"notes.txt", apps, nullptr, nullptr, none, noneInstalled) == L"notABackup");
+
+    CHECK(FolderSize(folder) == 5);
+    CHECK(FolderSize(folder / L"missing") == 0);
+
+    // Only the list of installed apps, with no settings found: still a backup.
+    RegDeleteTreeW(HKEY_CURRENT_USER, key);
+    fs::remove_all(folder);
+    saved.clear();
+    CHECK(BackupSettings(apps, installedNow, zip, saved).empty());
+    CHECK(saved.empty());
+    restored.clear();
+    installedThen.clear();
+    CHECK(RestoreSettings(zip, apps, nullptr, nullptr, restored, installedThen).empty());
+    CHECK(restored.empty() && installedThen.size() == 2);
+    CHECK(BackupSettings(apps, {}, zip, saved) == L"nothingToBackup");
 
     RegDeleteTreeW(HKEY_CURRENT_USER, key);
     fs::remove_all(folder);

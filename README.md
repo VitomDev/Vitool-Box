@@ -19,12 +19,13 @@ Browse the apps, read what each one does, and turn on the ones you want: Vitool 
 - 🔔 **Update notifications**: starts with Windows, waits in the notification area and lets you know when there are updates
 - 🗃️ **Group your apps' icons** (on by default): one Vitool Box icon next to the clock instead of one per app; click an app to use it, right-click for its menu
 - 🕰️ **Version history**: read the notes of every release and go back to an older version if a new one gives you trouble
-- 🔄 **Updates itself**: Vitool Box downloads its new version and restarts into it
-- 🤖 **Optional auto-update**: install your apps' updates every time you open Vitool Box
-- 💾 **Settings backup**: save the settings of your apps to a file and restore them later or on another PC
+- 🔄 **Updates itself**: Vitool Box downloads its new version, restarts into it and shows what is new
+- 🤖 **Optional auto-update**: install your apps' updates in the background, or every time you open Vitool Box
+- 💾 **Settings backup**: save the settings of your apps, and which ones you have installed, to a file. Restore it later or on another PC and install the missing apps in one go
 - ✨ **New apps appear automatically**, without updating Vitool Box, with a *New* badge
 - 🔍 **Search**, filter by *Installed*, *Updates* or category, and sort by name, newest or recently updated
-- ▶️ **Open** installed apps straight from their card, open their folder or repair them
+- ▶️ **Open** installed apps straight from their card, open their folder, see the space they take or repair them
+- ⌨️ **Keyboard friendly**: move through the apps with Tab and open them with Enter
 - 🧹 **Closes open apps** before updating them and starts them again afterwards
 - ⏸️ **Cancel** a download and **retry** when something fails
 - 🌍 **10 languages**: English, Español, Português (Brasil), Français, Deutsch, Italiano, Polski, 日本語, 한국어 and 简体中文
@@ -75,8 +76,9 @@ Without Smart App Control, SmartScreen may show "Windows protected your PC" the 
 - **Language**: the same as Windows, or any of the 10 languages
 - **Start with Windows** (on by default): keeps Vitool Box in the notification area and checks for updates every few hours. Closing the window hides it there; **Quit** is in the icon's menu
 - **Update notifications** (on with Start with Windows): a Windows notification when your apps have updates. The icon also gets a dot
+- **Install updates in the background** (off by default, needs Start with Windows): while Vitool Box waits in the notification area, it installs your apps' updates by itself and lets you know. Apps you have open are left for later
 - **Update everything when Vitool Box opens** (off by default): installs your apps' updates each time you open Vitool Box. Vitool Box itself is always updated by hand, from its banner
-- **Settings backup**: **Back up…** saves the settings of your apps to a `.zip`; **Restore…** puts them back (open apps are closed and started again)
+- **Settings backup**: **Back up…** saves the settings of your apps, and the list of the ones installed, to a `.zip`; **Restore…** puts the settings back (open apps are closed and started again) and offers to install the apps that are missing
 
 Some apps (like Iris Image) install for all users, so Windows asks for administrator permission when you turn them on.
 
