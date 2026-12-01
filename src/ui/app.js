@@ -330,6 +330,19 @@ async function fetchPublished() {
   return { apps, hubLatest: toHubLatest(catalog.hub), generated: Date.parse(catalog.generated) || 0 };
 }
 
+// The API list has no READMEs or release lists, and fetching them one by one
+// soon hits GitHub's hourly limit (60 requests): take them from the published
+// catalog, or the last one saved, where they are already included.
+function withSavedExtras(fresh, saved) {
+  for (const app of fresh.apps) {
+    const old = saved && (saved.apps || []).find((entry) => entry.repo === app.repo);
+    if (!old) continue;
+    if (!app.readmeHtml && old.readmeHtml) app.readmeHtml = old.readmeHtml;
+    if (!app.releaseList && old.releaseList && old.version === app.version) app.releaseList = old.releaseList;
+  }
+  return fresh;
+}
+
 async function fetchCatalog() {
   let published = null;
   try {
@@ -337,7 +350,7 @@ async function fetchCatalog() {
     if (Date.now() - published.generated < STALE_DAYS * 86400000) return published;
   } catch { /* Not published or unreachable: ask the API. */ }
   try {
-    return await fetchFromApi();
+    return withSavedExtras(await fetchFromApi(), published || readJson(CACHE_KEY, null));
   } catch (error) {
     if (published) return published;
     throw error;
@@ -890,12 +903,14 @@ async function loadReadme(app) {
     if (state.current === app.repo) renderDetail();
     return;
   }
+  state.readmes[app.repo] = 'loading';
   try {
     const response = await fetch(`${API}/repos/${OWNER}/${app.repo}/readme`, { headers: { Accept: 'application/vnd.github.html' } });
     if (!response.ok) throw new Error();
     state.readmes[app.repo] = sanitize(await response.text(), app);
   } catch {
-    state.readmes[app.repo] = `<p class="loading">${app.description ? '' : t('noDescription')}</p>`;
+    // Not kept, so Retry or opening the app again asks once more.
+    state.readmes[app.repo] = 'error';
   }
   whenIdle(() => { if (state.current === app.repo) renderDetail(); });
 }
@@ -959,7 +974,15 @@ function renderDetail() {
     body = el('div', { class: 'markdown' });
     if (state.tab === 'notes') {
       body.innerHTML = app.notesHtml ? sanitize(app.notesHtml, app) : `<p class="loading">${t('noNotes')}</p>`;
-    } else if (state.readmes[app.repo]) {
+    } else if (state.readmes[app.repo] === 'error') {
+      // GitHub unreachable or its hourly limit reached: show what is known.
+      body.append(app.description ? el('p', {}, app.description) : null,
+        el('p', { class: 'loading' }, t('noDescription'), ' ',
+          el('button', {
+            class: 'link-button',
+            onclick: () => { delete state.readmes[app.repo]; loadReadme(app); renderDetail(); },
+          }, t('retry'))));
+    } else if (state.readmes[app.repo] && state.readmes[app.repo] !== 'loading') {
       body.innerHTML = state.readmes[app.repo];
     } else {
       body.append(el('p', { class: 'loading' }, t('loading')));
@@ -1169,6 +1192,8 @@ function setView(view) {
 function showDetail(repo) {
   state.current = repo;
   state.tab = 'about';
+  // A README that failed before is asked for again.
+  if (state.readmes[repo] === 'error') delete state.readmes[repo];
   setView('detail');
 }
 
