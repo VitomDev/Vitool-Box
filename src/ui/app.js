@@ -413,6 +413,7 @@ function writeSettings() {
 }
 
 function applyCatalog(catalog) {
+  const first = !state.apps.length;
   state.apps = catalog.apps;
   state.hubLatest = catalog.hubLatest;
   state.releases = {};
@@ -420,6 +421,8 @@ function applyCatalog(catalog) {
   renderCategories();
   render();
   renderBanner();
+  // The first time the apps show up, they come in one by one.
+  if (first && state.view === 'home') fadeIn($('grid'));
 }
 
 // Fetched on every start so new releases show up right away; the cached list
@@ -927,8 +930,9 @@ function renderGrid() {
   const grid = $('grid');
   grid.classList.toggle('selecting', state.selecting);
   const openCard = (app) => (state.selecting ? toggleSelection(app) : showDetail(app.repo));
-  grid.replaceChildren(...visibleApps().map((app) => el('article', {
+  grid.replaceChildren(...visibleApps().map((app, index) => el('article', {
     class: `card${state.selected.has(app.appId) ? ' selected' : ''}`,
+    style: `--i:${index}`,
     tabindex: '0',
     'data-repo': app.repo,
     'aria-label': app.name,
@@ -1128,7 +1132,7 @@ function renderDetail() {
   }));
 
   detail.replaceChildren(...[
-    el('div', { class: 'detail-head' }, appIcon(app, true),
+    el('div', { class: 'detail-head', style: app.icon ? `--hero:url("${encodeURI(app.icon)}")` : null }, appIcon(app, true),
       el('div', { class: 'info' }, el('h1', {}, app.name), el('p', { class: 'tagline' }, app.tagline), meta,
         el('p', { class: 'detail-links' },
           el('a', { href: '#', class: 'button', onclick: (event) => { event.preventDefault(); send({ type: 'openUrl', url: app.homepage }); } }, t('viewOnGitHub')),
@@ -1317,12 +1321,25 @@ function render() {
   else renderGrid();
 }
 
-// Replays the fade-in on a view or a part of it.
+// Replays the fade-in on a view or a part of it. The class goes away once it
+// has played, so later redraws (e.g. an install finishing) don't replay it.
+const fadeTimers = new Map();
 function fadeIn(node) {
   node.classList.remove('fade-in');
   void node.offsetWidth;
   node.classList.add('fade-in');
+  clearTimeout(fadeTimers.get(node));
+  fadeTimers.set(node, setTimeout(() => node.classList.remove('fade-in'), 1100));
 }
+
+// The light on a card follows the pointer.
+document.addEventListener('pointermove', (event) => {
+  const card = event.target.closest && event.target.closest('.card');
+  if (!card) return;
+  const box = card.getBoundingClientRect();
+  card.style.setProperty('--mx', `${event.clientX - box.left}px`);
+  card.style.setProperty('--my', `${event.clientY - box.top}px`);
+}, { passive: true });
 
 function setView(view) {
   const main = document.querySelector('main');
