@@ -59,79 +59,112 @@ function send(message) {
   if (host) host.postMessage(message);
 }
 
-if (host) {
-  host.addEventListener('message', async (event) => {
-    const message = event.data;
-    switch (message.type) {
-      case 'hello':
-        state.hubVersion = message.version;
-        state.startup = message.startup === '1';
-        state.hidden = message.hidden === '1';
-        state.group = message.group === '1';
-        // Started again after a self-update that failed: say why on the banner.
-        if (message.updateError) state.errors.hub = message.updateError;
-        $('brand-version').textContent = `v${message.version}`;
-        renderBanner();
-        if (state.view === 'settings') renderSettings();
-        scheduleChecks();
-        maybeAutoUpdate();
-        break;
-      case 'state':
-        state.installed = message.apps;
-        state.stateReady = true;
-        render();
-        reportUpdates();
-        maybeAutoUpdate();
-        break;
-      case 'progress':
-        if (state.busy[message.appId]) state.busy[message.appId].percent = Number(message.percent);
-        if (message.appId === 'hub') renderBanner();
-        else renderBusy(message.appId);
-        break;
-      case 'running': {
-        delete state.busy[message.appId];
-        const app = appById(message.appId);
-        if (app) askToCloseApp(app, message.action);
-        render();
-        break;
-      }
-      case 'done':
-        delete state.busy[message.appId];
-        if (message.error === 'checksum' && message.appId !== 'hub' && await retriedWithNewCatalog(message.appId)) break;
-        if (message.error && message.error !== 'cancelled') state.errors[message.appId] = message.error;
-        if (message.appId === 'hub') renderBanner();
-        refreshInstalled();
-        runQueue();
-        break;
-      case 'startup':
-        state.startup = message.enabled === '1';
-        scheduleChecks();
-        renderSettings();
-        break;
-      case 'group':
-        state.group = message.enabled === '1';
-        renderSettings();
-        break;
-      case 'backupDone':
-      case 'restoreDone':
-        if (message.cancelled === '1') state.backupMessage = null;
-        else if (message.error) state.backupMessage = { error: true, text: errorText(message.error) };
-        else {
-          const names = message.apps.split(',').map((repo) => (appByRepo(repo) || { name: repo }).name).join(', ');
-          state.backupMessage = { error: false, text: t(message.type === 'backupDone' ? 'backupDone' : 'restoreDone', { apps: names }) };
-        }
-        renderSettings();
-        break;
-      case 'checkUpdates':
-        loadCatalog();
-        break;
-      case 'showUpdates':
-        state.filter = 'updates';
-        document.querySelectorAll('.chip').forEach((chip) => chip.classList.toggle('active', chip.dataset.filter === 'updates'));
-        showHome();
-        break;
-    }
+// A click only counts when the element pressed is still there when the button
+// is released. Redrawing in between (e.g. the installed list that arrives right
+// after the click that focused the window) drops the click, so work that would
+// redraw waits while a button is held.
+let pointerHeld = false;
+const heldWork = [];
+
+function whenIdle(work) {
+  if (pointerHeld) heldWork.push(work);
+  else work();
+}
+
+function releasePointer() {
+  if (!pointerHeld) return;
+  pointerHeld = false;
+  // After the click itself has been handled.
+  setTimeout(() => {
+    while (heldWork.length && !pointerHeld) heldWork.shift()();
   });
+}
+
+document.addEventListener('pointerdown', () => { pointerHeld = true; }, true);
+document.addEventListener('pointerup', releasePointer, true);
+document.addEventListener('pointercancel', releasePointer, true);
+// A button released outside the window sends no pointerup.
+document.addEventListener('pointermove', (event) => { if (!event.buttons) releasePointer(); }, true);
+window.addEventListener('blur', releasePointer);
+
+if (host) {
+  host.addEventListener('message', (event) => whenIdle(() => onHostMessage(event.data)));
+}
+
+async function onHostMessage(message) {
+  switch (message.type) {
+    case 'hello':
+      state.hubVersion = message.version;
+      state.startup = message.startup === '1';
+      state.hidden = message.hidden === '1';
+      state.group = message.group === '1';
+      // Started again after a self-update that failed: say why on the banner.
+      if (message.updateError) state.errors.hub = message.updateError;
+      $('brand-version').textContent = `v${message.version}`;
+      renderBanner();
+      if (state.view === 'settings') renderSettings();
+      scheduleChecks();
+      maybeAutoUpdate();
+      break;
+    case 'state': {
+      // Asked again on every focus: redraw only when something changed.
+      const changed = JSON.stringify(message.apps) !== JSON.stringify(state.installed);
+      state.installed = message.apps;
+      state.stateReady = true;
+      if (changed) render();
+      reportUpdates();
+      maybeAutoUpdate();
+      break;
+    }
+    case 'progress':
+      if (state.busy[message.appId]) state.busy[message.appId].percent = Number(message.percent);
+      if (message.appId === 'hub') renderBanner();
+      else renderBusy(message.appId);
+      break;
+    case 'running': {
+      delete state.busy[message.appId];
+      const app = appById(message.appId);
+      if (app) askToCloseApp(app, message.action);
+      render();
+      break;
+    }
+    case 'done':
+      delete state.busy[message.appId];
+      if (message.error === 'checksum' && message.appId !== 'hub' && await retriedWithNewCatalog(message.appId)) break;
+      if (message.error && message.error !== 'cancelled') state.errors[message.appId] = message.error;
+      // The progress bar goes now, even when the installed list stays the same.
+      render();
+      refreshInstalled();
+      runQueue();
+      break;
+    case 'startup':
+      state.startup = message.enabled === '1';
+      scheduleChecks();
+      renderSettings();
+      break;
+    case 'group':
+      state.group = message.enabled === '1';
+      renderSettings();
+      break;
+    case 'backupDone':
+    case 'restoreDone':
+      if (message.cancelled === '1') state.backupMessage = null;
+      else if (message.error) state.backupMessage = { error: true, text: errorText(message.error) };
+      else {
+        const names = message.apps.split(',').map((repo) => (appByRepo(repo) || { name: repo }).name).join(', ');
+        state.backupMessage = { error: false, text: t(message.type === 'backupDone' ? 'backupDone' : 'restoreDone', { apps: names }) };
+      }
+      renderSettings();
+      break;
+    case 'checkUpdates':
+      loadCatalog();
+      break;
+    case 'showUpdates':
+      state.filter = 'updates';
+      document.querySelectorAll('.chip').forEach((chip) => chip.classList.toggle('active', chip.dataset.filter === 'updates'));
+      showHome();
+      break;
+  }
 }
 
 function refreshInstalled() {
@@ -352,6 +385,7 @@ async function loadCatalog() {
   $('refresh').classList.add('spinning');
   try {
     const catalog = await fetchCatalog();
+    await new Promise(whenIdle);
     writeJson(CACHE_KEY, { ...catalog, time: Date.now() });
     state.notice = null;
     state.noticeUntil = null;
@@ -359,6 +393,7 @@ async function loadCatalog() {
     state.catalogReady = true;
     maybeAutoUpdate();
   } catch (error) {
+    await new Promise(whenIdle);
     state.notice = error.rateLimited ? 'rateLimited' : 'offline';
     state.noticeUntil = error.resetAt || null;
     renderBanner();
@@ -381,7 +416,7 @@ async function loadReleases(app) {
   } catch {
     state.releases[app.repo] = 'error';
   }
-  if (state.current === app.repo) renderDetail();
+  whenIdle(() => { if (state.current === app.repo) renderDetail(); });
 }
 
 // --- Helpers -------------------------------------------------------------------
@@ -862,7 +897,7 @@ async function loadReadme(app) {
   } catch {
     state.readmes[app.repo] = `<p class="loading">${app.description ? '' : t('noDescription')}</p>`;
   }
-  if (state.current === app.repo) renderDetail();
+  whenIdle(() => { if (state.current === app.repo) renderDetail(); });
 }
 
 function versionsView(app) {
@@ -957,10 +992,21 @@ function renderDetail() {
 }
 
 function renderBusy(appId) {
-  // Progress updates touch only the progress bars, not the whole page.
+  // Progress updates touch only the progress bars, not the whole page, and keep
+  // the Cancel button in place so a click on it is not lost.
+  const app = appById(appId);
+  if (!app) return;
   document.querySelectorAll(`[data-busy="${CSS.escape(appId)}"]`).forEach((node) => {
-    const app = appById(appId);
-    if (app) node.replaceWith(busyView(app));
+    const next = busyView(app);
+    if (!next) {
+      node.remove();
+    } else if (next.className === node.className && Boolean(next.querySelector('button')) === Boolean(node.querySelector('button'))) {
+      node.querySelector('.busy-label').textContent = next.querySelector('.busy-label').textContent;
+      node.querySelector('.progress').className = next.querySelector('.progress').className;
+      node.querySelector('.progress > div').style.width = next.querySelector('.progress > div').style.width;
+    } else {
+      node.replaceWith(next);
+    }
   });
 }
 
