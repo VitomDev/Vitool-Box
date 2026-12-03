@@ -5,7 +5,7 @@
 ;
 ; Built by build.ps1, which passes /DBuildDir=<folder with VitoolBox.exe>.
 
-#define AppVersion "1.3.0"
+#define AppVersion "1.4.0"
 #define AppName "Vitool Box"
 
 #ifndef BuildDir
