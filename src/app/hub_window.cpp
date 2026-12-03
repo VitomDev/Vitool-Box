@@ -261,6 +261,16 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             ResizeWebView();
             return 0;
+        case WM_MOVE:
+            // An open dropdown is a separate popup: it stays behind on screen
+            // unless WebView2 hears about the move and the page closes it.
+            if (controller_) controller_->NotifyParentWindowPositionChanged();
+            Post(R"({"type":"closePopups"})");
+            return 0;
+        case WM_NCLBUTTONDOWN:
+            // A click on the title bar or its buttons never reaches the page.
+            Post(R"({"type":"closePopups"})");
+            break;
         case WM_DPICHANGED: {
             const auto* suggested = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(window_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,

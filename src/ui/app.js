@@ -93,7 +93,17 @@ document.addEventListener('pointermove', (event) => { if (!event.buttons) releas
 window.addEventListener('blur', releasePointer);
 
 if (host) {
-  host.addEventListener('message', (event) => whenIdle(() => onHostMessage(event.data)));
+  host.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'closePopups') closePopups();
+    else whenIdle(() => onHostMessage(event.data));
+  });
+}
+
+// The window is moving or its title bar was clicked: an open dropdown list
+// would otherwise stay where it was. Losing focus closes it.
+function closePopups() {
+  const focused = document.activeElement;
+  if (focused && focused.tagName === 'SELECT') focused.blur();
 }
 
 async function onHostMessage(message) {
