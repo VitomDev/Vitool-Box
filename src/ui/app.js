@@ -405,7 +405,7 @@ function writeJson(key, value) {
 }
 
 function readSettings() {
-  return { autoUpdate: false, bgUpdate: false, notify: true, language: 'auto', sort: 'name', ...readJson(SETTINGS_KEY, {}) };
+  return { autoUpdate: false, bgUpdate: false, notify: true, language: 'auto', sort: 'name', theme: 'modern', ...readJson(SETTINGS_KEY, {}) };
 }
 
 function writeSettings() {
@@ -1237,6 +1237,16 @@ function renderSettings() {
   Object.entries(LANGUAGES).map(([code, name]) => el('option', { value: code }, name)));
   language.value = state.settings.language;
 
+  const theme = el('select', {
+    class: 'select', id: 'theme',
+    onchange: (event) => {
+      state.settings.theme = event.target.value;
+      writeSettings();
+      applyTheme(state.settings.theme);
+    },
+  }, el('option', { value: 'modern' }, t('themeModern')), el('option', { value: 'simple' }, t('themeSimple')));
+  theme.value = state.settings.theme === 'simple' ? 'simple' : 'modern';
+
   const backupBusy = state.backupMessage && state.backupMessage.working;
   const message = state.backupMessage && !backupBusy
     ? el('p', { class: state.backupMessage.error ? 'error' : 'note' }, state.backupMessage.text) : null;
@@ -1245,6 +1255,7 @@ function renderSettings() {
     el('h1', { class: 'page-title' }, t('settings')),
     el('h2', { class: 'section-title' }, t('general')),
     settingRow('language', t('language'), '', language),
+    settingRow('theme', t('theme'), t('themeText'), theme),
     settingRow('startup', t('startup'), t('startupText'), settingSwitch('startup', state.startup, false, () => {
       send({ type: 'startup', enabled: state.startup ? '0' : '1' });
     })),
