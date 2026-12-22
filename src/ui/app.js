@@ -185,18 +185,18 @@ async function onHostMessage(message) {
       break;
     case 'backupDone':
       state.backupMessage = message.cancelled === '1' ? null : backupReport(message);
-      renderSettings();
+      backupEnded();
       runQueue();
       break;
     case 'restoreFound':
       state.backupMessage = message.error ? { lines: [{ error: true, text: errorText(message.error) }] } : null;
-      renderSettings();
+      backupEnded();
       if (message.cancelled !== '1' && !message.error) chooseRestore(message);
       runQueue();
       break;
     case 'restoreDone':
       state.backupMessage = restoreReport(message);
-      renderSettings();
+      backupEnded();
       if (!message.error) offerBackupInstalls(message.installed || '');
       runQueue();
       break;
@@ -633,11 +633,21 @@ function stop(handler) {
 
 // --- Actions -------------------------------------------------------------------
 
+// Installing or removing an app would mix with a backup or a restore of its
+// data: says so on the app, with its Retry button.
+function waitForBackup(app, action) {
+  if (!backupWorking()) return false;
+  state.errors[app.appId] = 'busy';
+  state.lastAction[app.appId] = action;
+  render();
+  return true;
+}
+
 // options: release (another version than the latest), closeApp (the app was
 // open and the user agreed to close it), confirmed (admin notice accepted).
 function install(app, options = {}) {
   const asset = options.release ? options.release.asset : app.asset;
-  if (!asset || state.busy[app.appId]) return;
+  if (!asset || state.busy[app.appId] || waitForBackup(app, { action: 'install', release: options.release })) return;
   if (isEarly(app) && !options.confirmed && !options.earlyOk && !state.installed[app.appId]) {
     confirmDialog(t('earlyTitle', { name: app.name }), t('earlyText'), t('install'), () => install(app, { ...options, earlyOk: true }), false);
     return;
@@ -657,8 +667,9 @@ function install(app, options = {}) {
 }
 
 function uninstall(app, options = {}) {
-  if (state.busy[app.appId]) return;
+  if (state.busy[app.appId] || waitForBackup(app, { action: 'uninstall' })) return;
   const run = () => {
+    if (waitForBackup(app, { action: 'uninstall' })) return;
     delete state.errors[app.appId];
     state.lastAction[app.appId] = { action: 'uninstall' };
     state.busy[app.appId] = { action: 'uninstall', percent: -1 };
@@ -1354,6 +1365,8 @@ function renderSettings() {
   theme.value = state.settings.theme === 'simple' ? 'simple' : 'modern';
 
   const backupBusy = backupWorking();
+  const appsBusy = Object.keys(state.busy).length > 0 || state.queue.length > 0;
+  const backupTitle = appsBusy ? t('waitInstalls') : null;
   const message = state.backupMessage && !backupBusy
     ? state.backupMessage.lines.map((line) => el('p', { class: line.error ? 'error' : 'note' }, line.text)) : null;
 
@@ -1391,8 +1404,8 @@ function renderSettings() {
     el('div', { class: 'setting' },
       el('div', {}, el('span', {}, t('backupText')), message),
       el('div', { class: 'setting-buttons' },
-        el('button', { class: 'button', disabled: backupBusy, onclick: startBackup }, backupBusy ? t('working') : t('backupButton')),
-        el('button', { class: 'button', disabled: backupBusy, onclick: openBackup }, t('restoreButton')))),
+        el('button', { class: 'button', disabled: backupBusy || appsBusy, title: backupTitle, onclick: startBackup }, backupBusy ? t('working') : t('backupButton')),
+        el('button', { class: 'button', disabled: backupBusy || appsBusy, title: backupTitle, onclick: openBackup }, t('restoreButton')))),
     el('h2', { class: 'section-title' }, t('about')),
     el('div', { class: 'setting' },
       el('div', {}, el('strong', {}, `Vitool Box ${state.hubVersion || ''}`), el('span', {}, t('aboutText'))),
@@ -1408,6 +1421,15 @@ function openFeedback(appName) {
 
 function backupWorking() {
   return Boolean(state.backupMessage && state.backupMessage.working);
+}
+
+// A backup, a restore or its question is over: what waited for it can go on.
+function backupEnded() {
+  for (const appId of Object.keys(state.errors)) {
+    if (state.errors[appId] === 'busy') delete state.errors[appId];
+  }
+  if (state.view === 'settings') renderSettings();
+  else render();
 }
 
 function repoName(repo) {

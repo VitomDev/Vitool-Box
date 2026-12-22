@@ -613,6 +613,11 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
     const auto fileName = Utf8ToWide(Field(message, "fileName"));
     const auto exe = Utf8ToWide(Field(message, "exe"));
     const bool closeApp = Field(message, "closeApp") == "1";
+    if (backupRunning_ || selfUpdating_) {
+        // Installing writes to the same places a backup reads and a restore replaces.
+        Post(R"({"type":"done","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(install ? "install" : "uninstall") + R"(,"error":"busy"})");
+        return;
+    }
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     cancels_[appId] = cancel;
     ++runningOperations_;
@@ -672,9 +677,9 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
         return;
     }
     if (selfUpdating_) return;
-    if (backupRunning_) {
-        // Updating ends this process, and it would leave the settings halfway.
-        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":"busy"})");
+    if (backupRunning_ || runningOperations_ > 0) {
+        // Updating ends this process, and it would leave the settings, or an app, halfway.
+        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(backupRunning_ ? "busy" : "busyApps") + "}");
         return;
     }
     selfUpdating_ = true;
@@ -757,8 +762,17 @@ void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     }).detach();
 }
 
+// Why a backup or a restore can't start now, as an error key.
+std::string HubWindow::WhyNoBackup() const {
+    if (backupRunning_ || selfUpdating_) return "busy";
+    return runningOperations_ > 0 ? "busyApps" : "";
+}
+
 void HubWindow::StartBackup(const std::string& spec, const std::string& installedIds) {
-    if (backupRunning_ || selfUpdating_) return;
+    if (const auto error = WhyNoBackup(); !error.empty()) {
+        Post(R"({"type":"backupDone","error":)" + JsonQuote(error) + "}");
+        return;
+    }
     backupRunning_ = true;
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -789,7 +803,10 @@ void HubWindow::StartBackup(const std::string& spec, const std::string& installe
 }
 
 void HubWindow::OpenBackup(const std::string& spec) {
-    if (backupRunning_ || selfUpdating_) return;
+    if (const auto error = WhyNoBackup(); !error.empty()) {
+        Post(R"({"type":"restoreFound","error":)" + JsonQuote(error) + "}");
+        return;
+    }
     backupRunning_ = true;
     restoreZip_ = PickZip(window_, false, L"");
     if (restoreZip_.empty()) {
@@ -808,8 +825,9 @@ void HubWindow::OpenBackup(const std::string& spec) {
 }
 
 void HubWindow::StartRestore(const std::string& spec) {
-    if (backupRunning_ || selfUpdating_ || restoreZip_.empty()) {
-        Post(R"({"type":"restoreDone","error":"unknown"})");
+    const auto error = restoreZip_.empty() ? std::string("unknown") : WhyNoBackup();
+    if (!error.empty()) {
+        Post(R"({"type":"restoreDone","error":)" + JsonQuote(error) + "}");
         return;
     }
     backupRunning_ = true;

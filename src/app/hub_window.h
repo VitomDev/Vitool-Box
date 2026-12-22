@@ -62,6 +62,7 @@ private:
     // put back the apps the user chose.
     void OpenBackup(const std::string& spec);
     void StartRestore(const std::string& spec);
+    std::string WhyNoBackup() const;
     // The end of any of the three: json is what the page gets.
     void FinishBackup(const std::string& json);
 
