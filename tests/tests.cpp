@@ -515,7 +515,7 @@ TEST(NamesInAnArchiveStayInTheirFolder) {
     WriteFile(archive / L"vitool-backup.txt", "x");
     WriteFile(archive / L"Notes-App" / L"APPDATA" / L"Notes" / L"~v1", "evil");
     WriteFile(archive / L"Vault-App" / L"LOCALAPPDATA" / L"Vault" / L"~v2", "good");
-    for (const char* name : {"..\\..\\x", "../x", "C:x", "..", ""}) {
+    for (const char* name : {"..\\..\\x", "../x", "C:x", "..", ".. ", ". .", "...", ""}) {
         WriteFile(archive / L"file-names.txt", std::string("1\t") + name + "\n2\tvault.dat\n");
         fs::remove(box.zip);
         CHECK(Zip(box.zip, archive));

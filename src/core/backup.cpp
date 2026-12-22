@@ -269,7 +269,8 @@ bool HasPlainName(const std::wstring& name) {
 }
 
 bool IsFileName(const std::wstring& name) {
-    if (name.empty() || name.size() > 255 || name == L"." || name == L"..") return false;
+    // Most programs drop the dots and spaces at the end, and ".. " is ".." to them.
+    if (name.size() > 255 || name.find_first_not_of(L". ") == std::wstring::npos) return false;
     return std::none_of(name.begin(), name.end(), [](wchar_t c) { return c < 0x20 || std::wstring_view(L"<>:\"/\\|?*").find(c) != std::wstring_view::npos; });
 }
 
