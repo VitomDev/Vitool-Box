@@ -164,6 +164,8 @@ async function onHostMessage(message) {
       if (state.quiet[message.appId]) state.skipped.add(state.quiet[message.appId]);
       if (message.error === 'checksum' && message.appId !== 'hub' && await retriedWithNewCatalog(message.appId)) break;
       if (message.error && message.error !== 'cancelled') state.errors[message.appId] = message.error;
+      // The operation it had to wait for, of before the page was loaded again.
+      else if (state.errors[message.appId] === 'busyApps') delete state.errors[message.appId];
       delete state.sizes[message.appId];
       if (state.quiet[message.appId]) {
         delete state.quiet[message.appId];

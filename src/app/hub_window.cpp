@@ -644,14 +644,20 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
         Post(R"({"type":"done","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(install ? "install" : "uninstall") + R"(,"error":"busy"})");
         return;
     }
+    // The page that started the other one may be gone: it was loaded again.
+    if (cancels_.contains(appId)) {
+        Post(R"({"type":"done","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(install ? "install" : "uninstall") + R"(,"error":"busyApps"})");
+        return;
+    }
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     cancels_[appId] = cancel;
     ++runningOperations_;
     std::thread([=, this, window = window_, tasks = tasks_] {
         const auto post = [&](const std::string& json) { RunOnWindow(window, tasks, [this, json] { Post(json); }); };
         const auto finish = [&](const std::string& json) {
-            RunOnWindow(window, tasks, [this, json] {
+            RunOnWindow(window, tasks, [this, json, appId] {
                 --runningOperations_;
+                cancels_.erase(appId);
                 Post(json);
             });
         };
