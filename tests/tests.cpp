@@ -694,7 +694,7 @@ TEST(RestoreRollsBackWhenALaterStepFails) {
     // Without an export to go back to, the key is not touched.
     box.registry.failExport = true;
     result = box.Restore();
-    CHECK(result.failed.size() == 1 && box.VaultIs("new") && box.Folders() == 2);
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"registryExport" && box.VaultIs("new") && box.Folders() == 2);
     box.registry.failExport = false;
 
     // Not even the old key can be put back: the folder is, and the export stays.
@@ -1250,6 +1250,27 @@ TEST(AppsThatCannotBeCopiedAreLeftOutOfTheBackup) {
     lock.Close();
     CHECK(box.Backup().saved.size() == 3);
     CHECK(InspectBackup(box.zip, box.apps, box.places).apps.size() == 3);
+}
+
+TEST(RegistryTextsThatAreNotSafeAreToldWhenSaving) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    // An ordinary export, but with a text reg.exe could take for another key.
+    box.registry.keys[L"Vault"] = "one\r\n[section]\r\ntwo";
+    const auto zip = box.zip;
+    box.zip = box.root / L"new.zip";
+    const auto saved = box.Backup();
+    CHECK(saved.error.empty() && saved.failed.size() == 1 && saved.failed[0].app == L"Vault-App" && saved.failed[0].error == L"registryText");
+    CHECK((saved.saved == Names{L"Notes-App", L"Meter-App"}));
+    // Nor is it replaced by a restore, which could not put it back.
+    box.zip = zip;
+    const auto result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"registryText" && box.registry.keys[L"Vault"] == "one\r\n[section]\r\ntwo");
+    CHECK(result.restored.size() == 2 && result.aside.empty() && box.Asides() == 0 && box.Folders() == 3);
+    // Lines that can't be taken for one are fine.
+    box.registry.keys[L"Vault"] = "one\r\ntwo [section]\r\n";
+    box.zip = box.root / L"lines.zip";
+    CHECK(box.Backup().failed.empty());
 }
 
 TEST(AnOldBackupStaysWhenTheNewOneCannotReplaceIt) {

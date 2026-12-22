@@ -206,8 +206,7 @@ public:
         return status == ERROR_FILE_NOT_FOUND ? Presence::Missing : Presence::Unknown;
     }
     bool Export(const std::wstring& name, const fs::path& file) override {
-        return RunTool(L"reg.exe", L"export " + Quoted(L"HKCU\\Software\\" + name) + L" " + Quoted(file) + L" /y") &&
-               RegFileOnlyTouches(ReadRegFile(file), FullKey(name));
+        return RunTool(L"reg.exe", L"export " + Quoted(L"HKCU\\Software\\" + name) + L" " + Quoted(file) + L" /y");
     }
     bool Import(const fs::path& file) override { return RunTool(L"reg.exe", L"import " + Quoted(file)); }
     bool Remove(const std::wstring& name) override {
@@ -506,8 +505,20 @@ std::vector<std::wstring> ReadInstalledList(const fs::path& file) {
     return installed;
 }
 
-// Copies everything one app lists into a folder. found: it had something to copy.
-bool CollectApp(const BackupApp& app, const fs::path& folder, const BackupPlaces& places, bool& found) {
+// Exports a key, if it can be imported again: reg.exe could take a line of a
+// text that starts with "[" for another key, and there is no way to be sure it
+// won't. Returns an error key.
+std::wstring ExportKey(const std::wstring& name, const fs::path& file, const BackupPlaces& places) {
+    const bool exported = places.registry->Export(name, file);
+    if (exported && RegFileOnlyTouches(ReadRegFile(file), FullKey(name))) return {};
+    std::error_code ignored;
+    fs::remove(file, ignored);
+    return exported ? L"registryText" : L"registryExport";
+}
+
+// Copies everything one app lists into a folder. found: it had something to
+// copy. Returns an error key.
+std::wstring CollectApp(const BackupApp& app, const fs::path& folder, const BackupPlaces& places, bool& found) {
     for (const auto& text : app.entries) {
         const auto entry = ParseEntry(text);
         if (!entry) continue;
@@ -517,23 +528,21 @@ bool CollectApp(const BackupApp& app, const fs::path& folder, const BackupPlaces
             found = true;
             std::error_code error;
             fs::create_directories(folder / L"registry", error);
-            if (error || presence != RegistryStore::Presence::Present ||
-                !places.registry->Export(entry->name, folder / L"registry" / (entry->name + L".reg"))) {
-                return false;
-            }
+            if (error || presence != RegistryStore::Presence::Present) return L"backupCopy";
+            if (auto problem = ExportKey(entry->name, folder / L"registry" / (entry->name + L".reg"), places); !problem.empty()) return problem;
         } else {
             const auto& root = RootOf(entry->place, places);
-            if (root.empty()) return false;
+            if (root.empty()) return L"backupCopy";
             const auto source = root / entry->name;
             std::error_code error;
             const auto type = fs::status(source, error).type();
             if (type == fs::file_type::not_found) continue;
             found = true;
-            if (type != fs::file_type::directory) return false;
-            if (!CopyFolder(source, folder / FolderInArchive(entry->place) / entry->name)) return false;
+            if (type != fs::file_type::directory) return L"backupCopy";
+            if (!CopyFolder(source, folder / FolderInArchive(entry->place) / entry->name)) return L"backupCopy";
         }
     }
-    return true;
+    return {};
 }
 
 // One thing an app gets back from the archive.
@@ -605,14 +614,6 @@ std::optional<KeyValues> ReadKeyValues(std::wstring_view content, std::wstring_v
 
 std::optional<KeyValues> ReadKeyFile(const fs::path& file, const std::wstring& name) {
     return ReadKeyValues(ReadRegFile(file), FullKey(name));
-}
-
-// Exports a key, if it can be imported again.
-bool ExportKey(const std::wstring& name, const fs::path& file, const BackupPlaces& places) {
-    if (places.registry->Export(name, file) && ReadKeyFile(file, name)) return true;
-    std::error_code ignored;
-    fs::remove(file, ignored);
-    return false;
 }
 
 bool Apply(RestoreJournal& journal, size_t index, const BackupPlaces& places) {
@@ -851,8 +852,8 @@ void RestoreApp(const BackupApp& app, const Archive& archive, const BackupPlaces
         if (step.key.empty()) continue;
         const auto presence = places.registry->Find(step.key);
         if (presence == Presence::Missing) continue;
-        if (presence == Presence::Unknown || !ExportKey(step.key, step.previous, places)) {
-            giveUp(L"restoreFailed");
+        if (auto problem = presence == Presence::Unknown ? L"registryExport" : ExportKey(step.key, step.previous, places); !problem.empty()) {
+            giveUp(std::move(problem));
             if (after) after(app);
             return;
         }
@@ -1216,7 +1217,7 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
         }
     }
 
-    const auto leaveOut = [&](const std::wstring& app, const fs::path& folder, const wchar_t* why) {
+    const auto leaveOut = [&](const std::wstring& app, const fs::path& folder, const std::wstring& why) {
         std::error_code ignored;
         fs::remove_all(Long(folder), ignored);
         result.failed.push_back({app, why});
@@ -1232,11 +1233,12 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
     for (const auto& app : apps) {
         const auto folder = partial / std::to_wstring(result.saved.size() + result.failed.size());
         bool found = false;
-        const bool copied = CollectApp(app, folder, places, found);
-        if (!found && copied) continue;
+        auto problem = CollectApp(app, folder, places, found);
+        if (!found && problem.empty()) continue;
         Contents own;
-        if (!copied || !AddContents(folder, app.name, own)) {
-            leaveOut(app.name, folder, L"backupCopy");
+        if (problem.empty() && !AddContents(folder, app.name, own)) problem = L"backupCopy";
+        if (!problem.empty()) {
+            leaveOut(app.name, folder, problem);
             continue;
         }
         size_t longest = 0;
