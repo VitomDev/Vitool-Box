@@ -23,14 +23,8 @@ using Microsoft::WRL::ComPtr;
 namespace vitool {
 namespace {
 
-constexpr UINT WM_APP_POST = WM_APP + 1;
-constexpr UINT WM_APP_OPERATION_DONE = WM_APP + 2;
-constexpr UINT WM_APP_QUIT_FOR_UPDATE = WM_APP + 3;
+constexpr UINT WM_APP_TASKS = WM_APP + 1;   // something is waiting in tasks_
 constexpr UINT WM_APP_TRAY = WM_APP + 4;
-constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 5;
-constexpr UINT WM_APP_UPDATE_DOWNLOADED = WM_APP + 6;
-constexpr UINT WM_APP_UPDATE_INSTALLED = WM_APP + 7;
-constexpr UINT WM_APP_BACKUP_DONE = WM_APP + 8;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1;
 constexpr UINT kMenuCheck = 2;
@@ -61,12 +55,10 @@ std::string Field(const JsonObject& object, const char* key) {
     return it == object.end() ? std::string() : it->second;
 }
 
-// Posts JSON to the page from a worker thread.
-auto PosterFor(HWND window) {
-    return [window](std::string json) {
-        auto* heap = new std::string(std::move(json));
-        if (!PostMessageW(window, WM_APP_POST, 0, reinterpret_cast<LPARAM>(heap))) delete heap;
-    };
+// Runs task on the thread of the window that owns the queue.
+void RunOnWindow(HWND window, const std::shared_ptr<TaskQueue>& tasks, std::function<void()> task) {
+    tasks->Push(std::move(task));
+    PostMessageW(window, WM_APP_TASKS, 0, 0);
 }
 
 std::string JoinUtf8(const std::vector<std::wstring>& items) {
@@ -317,34 +309,9 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 trayGroup_.SetDarkMode(darkMode_);
             }
             return 0;
-        case WM_APP_POST: {
-            std::unique_ptr<std::string> json(reinterpret_cast<std::string*>(lParam));
-            Post(*json);
+        case WM_APP_TASKS:
+            tasks_->Run();
             return 0;
-        }
-        case WM_APP_OPERATION_DONE:
-            --runningOperations_;
-            return 0;
-        case WM_APP_BACKUP_DONE:
-            --runningOperations_;
-            backupRunning_ = false;
-            return 0;
-        case WM_APP_QUIT_FOR_UPDATE:
-            DestroyWindow(window_);
-            return 0;
-        case WM_APP_UPDATE_PROGRESS:
-            updateWindow_.SetProgress(static_cast<int>(wParam) * 0.75, strings_["updDownload"]);
-            return 0;
-        case WM_APP_UPDATE_DOWNLOADED: {
-            std::unique_ptr<VerifiedSetup> setup(reinterpret_cast<VerifiedSetup*>(lParam));
-            InstallSelfUpdate(*setup);
-            return 0;
-        }
-        case WM_APP_UPDATE_INSTALLED: {
-            std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lParam));
-            FinishSelfUpdate(wParam != 0, error ? *error : std::wstring());
-            return 0;
-        }
         case WM_CLOSE:
             if (keepInTray_ || groupIcons_) {
                 ShowWindow(window_, SW_HIDE);
@@ -541,12 +508,12 @@ void HubWindow::OnWebMessage(const std::string& json) {
         }
     } else if (type == "size") {
         // Walking the folder can take a moment: off the UI thread.
-        HWND window = window_;
-        std::thread([window, appId] {
+        std::thread([this, window = window_, tasks = tasks_, appId] {
             const auto installed = FindInstalled(Utf8ToWide(appId));
             if (!installed || installed->location.empty()) return;
-            PosterFor(window)(R"({"type":"size","appId":)" + JsonQuote(appId) + R"(,"bytes":")" +
-                              std::to_string(FolderSize(installed->location)) + "\"}");
+            const auto json = R"({"type":"size","appId":)" + JsonQuote(appId) + R"(,"bytes":")" +
+                              std::to_string(FolderSize(installed->location)) + "\"}";
+            RunOnWindow(window, tasks, [this, json] { Post(json); });
         }).detach();
     } else if (type == "backup") {
         StartBackup(Field(*message, "spec"), Field(*message, "installed"));
@@ -569,9 +536,14 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     cancels_[appId] = cancel;
     ++runningOperations_;
-    HWND window = window_;
-    std::thread([=] {
-        const auto post = PosterFor(window);
+    std::thread([=, this, window = window_, tasks = tasks_] {
+        const auto post = [&](const std::string& json) { RunOnWindow(window, tasks, [this, json] { Post(json); }); };
+        const auto finish = [&](const std::string& json) {
+            RunOnWindow(window, tasks, [this, json] {
+                --runningOperations_;
+                Post(json);
+            });
+        };
         const auto id = Utf8ToWide(appId);
         const std::string action = install ? "install" : "uninstall";
         std::wstring error;
@@ -580,8 +552,7 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
         bool reopen = false;
         if (const auto installed = FindInstalled(id); installed && IsRunningFrom(installed->location)) {
             if (!closeApp) {
-                post(R"({"type":"running","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(action) + "}");
-                PostMessageW(window, WM_APP_OPERATION_DONE, 0, 0);
+                finish(R"({"type":"running","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(action) + "}");
                 return;
             }
             if (!CloseProgramsIn(installed->location)) error = L"closeFailed";
@@ -610,9 +581,8 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
                 ShellExecuteW(nullptr, L"open", program.c_str(), nullptr, installed->location.c_str(), SW_SHOWNORMAL);
             }
         }
-        post(R"({"type":"done","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(action) + R"(,"error":)" +
-             JsonQuote(WideToUtf8(error)) + "}");
-        PostMessageW(window, WM_APP_OPERATION_DONE, 0, 0);
+        finish(R"({"type":"done","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(action) + R"(,"error":)" +
+               JsonQuote(WideToUtf8(error)) + "}");
     }).detach();
 }
 
@@ -633,24 +603,24 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
         updateWindow_.SetProgress(0, strings_["updDownload"]);
         ShowWindow(window_, SW_HIDE);
     }
-    HWND window = window_;
-    std::thread([=] {
+    std::thread([=, this, window = window_, tasks = tasks_] {
         VerifiedSetup setup;
         int lastPercent = -1;
         const auto error = DownloadSelfUpdate(url, sha256, fileName, [&](uint64_t received, uint64_t total) {
             const int percent = total ? static_cast<int>(received * 100 / total) : 0;
             if (percent != lastPercent) {
                 lastPercent = percent;
-                PostMessageW(window, WM_APP_UPDATE_PROGRESS, percent, 0);
+                RunOnWindow(window, tasks, [this, percent] { updateWindow_.SetProgress(percent * 0.75, strings_["updDownload"]); });
             }
             return true;
         }, setup);
-        if (error.empty()) {
-            PostMessageW(window, WM_APP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(new VerifiedSetup(setup)));
-        } else {
-            PosterFor(window)(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
-            PostMessageW(window, WM_APP_UPDATE_INSTALLED, 0, 0);
-        }
+        RunOnWindow(window, tasks, [this, setup, error] {
+            if (error.empty()) {
+                InstallSelfUpdate(setup);
+            } else {
+                FinishSelfUpdate(false, error);
+            }
+        });
     }).detach();
 }
 
@@ -659,7 +629,6 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     // Let go of everything the installer replaces or waits for: the running
     // executable, the UI files and the single-instance mutex.
     if (const auto error = MakeWayForUpdate(); !error.empty()) {
-        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
         FinishSelfUpdate(false, error);
         return;
     }
@@ -673,17 +642,16 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     }
     trayGroup_.Stop();
     SetTrayVisible(false);
-    HWND window = window_;
-    std::thread([=] {
+    std::thread([this, window = window_, tasks = tasks_, setup] {
         const auto error = RunSelfUpdate(setup);
-        PostMessageW(window, WM_APP_UPDATE_INSTALLED, error.empty() ? 1 : 0,
-                     error.empty() ? 0 : reinterpret_cast<LPARAM>(new std::wstring(error)));
+        RunOnWindow(window, tasks, [this, error] { FinishSelfUpdate(error.empty(), error); });
     }).detach();
 }
 
 void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     if (webView_) {
-        // It didn't get to the installer: nothing was touched, carry on.
+        // It didn't get to the installer: nothing was touched, carry on and say why.
+        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
         selfUpdating_ = false;
         updateWindow_.Close();
         ShowHub();
@@ -699,12 +667,11 @@ void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
         const std::wstring arguments = std::wstring(kUpdateErrorArgument) + (error.empty() ? L"installerStart" : error);
         ShellExecuteW(nullptr, L"open", OwnExecutable().c_str(), arguments.c_str(), nullptr, SW_SHOWNORMAL);
     }
-    HWND window = window_;
-    std::thread([=] {
+    std::thread([this, window = window_, tasks = tasks_, installed] {
         // The installer starts the new version; stay until its window is up.
         for (int attempt = 0; installed && attempt < 75 && !NewHubIsRunning(); ++attempt) Sleep(200);
         Sleep(installed ? 600 : 0);
-        PostMessageW(window, WM_APP_QUIT_FOR_UPDATE, 0, 0);
+        RunOnWindow(window, tasks, [this] { DestroyWindow(window_); });
     }).detach();
 }
 
@@ -722,8 +689,7 @@ void HubWindow::StartBackup(const std::string& spec, const std::string& installe
         return;
     }
     ++runningOperations_;
-    HWND window = window_;
-    std::thread([=] {
+    std::thread([=, this, window = window_, tasks = tasks_] {
         // "installed" is a comma-separated list of AppIds.
         std::vector<std::wstring> installed;
         const auto ids = Utf8ToWide(installedIds);
@@ -734,9 +700,9 @@ void HubWindow::StartBackup(const std::string& spec, const std::string& installe
             start = end + 1;
         }
         const auto result = BackupSettings(ParseBackupSpec(Utf8ToWide(spec)), installed, zip, UserPlaces());
-        PosterFor(window)(R"({"type":"backupDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
-                          JsonQuote(JoinUtf8(result.saved)) + R"(,"failed":)" + JsonQuote(JoinUtf8(result.failed)) + "}");
-        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
+        const auto json = R"({"type":"backupDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
+                          JsonQuote(JoinUtf8(result.saved)) + R"(,"failed":)" + JsonQuote(JoinUtf8(result.failed)) + "}";
+        RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
     }).detach();
 }
 
@@ -750,14 +716,12 @@ void HubWindow::OpenBackup(const std::string& spec) {
         return;
     }
     ++runningOperations_;
-    HWND window = window_;
-    std::thread([window, spec, zip = restoreZip_] {
+    std::thread([this, window = window_, tasks = tasks_, spec, zip = restoreZip_] {
         const auto contents = InspectBackup(zip, ParseBackupSpec(Utf8ToWide(spec)), UserPlaces());
-        // First, so the answer finds it over.
-        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
-        PosterFor(window)(R"({"type":"restoreFound","error":)" + JsonQuote(WideToUtf8(contents.error)) + R"(,"apps":)" +
+        const auto json = R"({"type":"restoreFound","error":)" + JsonQuote(WideToUtf8(contents.error)) + R"(,"apps":)" +
                           JsonQuote(JoinUtf8(contents.apps)) + R"(,"data":)" + JsonQuote(JoinUtf8(contents.withData)) + R"(,"installed":)" +
-                          JsonQuote(JoinUtf8(contents.installed)) + R"(,"date":")" + std::to_string(contents.madeAt) + "\"}");
+                          JsonQuote(JoinUtf8(contents.installed)) + R"(,"date":")" + std::to_string(contents.madeAt) + "\"}";
+        RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
     }).detach();
 }
 
@@ -768,8 +732,7 @@ void HubWindow::StartRestore(const std::string& spec) {
     }
     backupRunning_ = true;
     ++runningOperations_;
-    HWND window = window_;
-    std::thread([window, spec, zip = std::move(restoreZip_)] {
+    std::thread([this, window = window_, tasks = tasks_, spec, zip = std::move(restoreZip_)] {
         // An open app would write its old settings back when it quits: close it
         // first and start it again afterwards. One that stays open is left alone.
         bool reopen = false;
@@ -790,12 +753,18 @@ void HubWindow::StartRestore(const std::string& spec) {
         for (const auto& problem : result.failed) failed += WideToUtf8(problem.app + L"\t" + problem.error + L"\n");
         std::string kept;
         for (const auto& path : result.kept) kept += WideToUtf8(path.wstring() + L"\n");
-        PosterFor(window)(R"({"type":"restoreDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
+        const auto json = R"({"type":"restoreDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
                           JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(failed) + R"(,"kept":)" + JsonQuote(kept) +
-                          R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}");
-        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
+                          R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}";
+        RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
     }).detach();
     restoreZip_.clear();
+}
+
+void HubWindow::FinishBackup(const std::string& json) {
+    --runningOperations_;
+    backupRunning_ = false;
+    Post(json);
 }
 
 void HubWindow::ShowHub() {

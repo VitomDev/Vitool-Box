@@ -19,6 +19,7 @@
 #include "app/update_window.h"
 #include "core/json.h"
 #include "core/packages.h"
+#include "core/task_queue.h"
 
 namespace vitool {
 
@@ -58,6 +59,8 @@ private:
     // put back the apps the user chose.
     void OpenBackup(const std::string& spec);
     void StartRestore(const std::string& spec);
+    // The end of any of the three: json is what the page gets.
+    void FinishBackup(const std::string& json);
 
     void SetTrayVisible(bool visible);
     void UpdateTrayIcon();
@@ -78,6 +81,7 @@ private:
     bool trayVisible_ = false;
     int updateCount_ = 0;
     std::string updateError_;   // why the last self-update failed, for the UI
+    std::shared_ptr<TaskQueue> tasks_ = std::make_shared<TaskQueue>();   // from the worker threads
     int runningOperations_ = 0;
     bool backupRunning_ = false;    // from picking the file until it is done
     bool selfUpdating_ = false;

@@ -7,6 +7,7 @@
 #include "core/json.h"
 #include "core/packages.h"
 #include "core/paths.h"
+#include "core/task_queue.h"
 #include "core/text.h"
 
 #include <windows.h>
@@ -18,6 +19,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace vitool;
@@ -200,6 +202,22 @@ TEST(BackupSpecIsParsed) {
     CHECK(apps[0].name == L"Vela");
     CHECK(apps[0].exe == L"Vela.exe");
     CHECK(apps[0].entries.size() == 1);
+}
+
+TEST(TheQueueRunsTasksInOrderAndOnce) {
+    TaskQueue queue;
+    queue.Run();   // a forged message: nothing waits
+    std::string order;
+    std::thread([&] {
+        queue.Push([&] { order += 'a'; });
+        queue.Push([&] {
+            order += 'b';
+            queue.Push([&] { order += 'c'; });
+        });
+    }).join();
+    queue.Run();
+    queue.Run();
+    CHECK(order == "abc");
 }
 
 const std::wstring kHeader = L"Windows Registry Editor Version 5.00\r\n\r\n";
