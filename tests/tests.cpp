@@ -4,11 +4,13 @@
 
 #include "core/backup.h"
 #include "core/download.h"
+#include "core/executable_swap.h"
 #include "core/json.h"
 #include "core/packages.h"
 #include "core/paths.h"
 #include "core/task_queue.h"
 #include "core/text.h"
+#include "core/ui_folder.h"
 
 #include <windows.h>
 
@@ -583,6 +585,70 @@ TEST(AnOldBackupStaysWhenTheNewOneCannotReplaceIt) {
     CHECK(ReadFile(box.zip) == old);
     // Local, Roaming, staging and the backup: no unfinished file is left.
     CHECK(std::distance(fs::directory_iterator(box.root), {}) == 4);
+}
+
+// An app folder with the given UI folders, each with a file that says which.
+struct AppFolder {
+    fs::path path = fs::temp_directory_path() / (L"vitoolbox-swap-test-" + std::to_wstring(GetCurrentProcessId()));
+    AppFolder(std::initializer_list<const char*> folders) {
+        fs::remove_all(path);
+        fs::create_directories(path);
+        for (const auto* folder : folders) WriteFile(path / folder / "app.js", folder);
+    }
+    ~AppFolder() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    std::string Ui() { return ReadFile(path / L"ui" / L"app.js"); }
+};
+
+TEST(TheExecutableIsNeverMissing) {
+    AppFolder app{};
+    const auto exe = app.path / L"App.exe", moved = app.path / L"App.exe.old";
+    WriteFile(exe, "old version");
+    WriteFile(moved, "left over");
+    CHECK(MoveExecutableAside(exe, moved));
+    CHECK(ReadFile(exe) == "old version" && ReadFile(moved) == "old version" && !fs::exists(ExecutableCopy(exe)));
+    // The installer got to write its own before it failed.
+    WriteFile(exe, "new version");
+    CHECK(RestoreExecutable(exe, moved));
+    CHECK(ReadFile(exe) == "old version" && !fs::exists(moved));
+
+    // It can't be moved: nothing changes.
+    fs::create_directories(moved);
+    CHECK(!MoveExecutableAside(exe, moved));
+    CHECK(ReadFile(exe) == "old version" && !fs::exists(ExecutableCopy(exe)));
+}
+
+TEST(AnInterruptedUiSwapIsFinishedAtTheStart) {
+    {
+        AppFolder app{"ui.old", "ui.new"};
+        CHECK(RecoverUi(app.path) && app.Ui() == "ui.new");
+        CHECK(!fs::exists(app.path / L"ui.old") && !fs::exists(app.path / L"ui.new"));
+    }
+    {
+        AppFolder app{"ui.old"};
+        CHECK(RecoverUi(app.path) && app.Ui() == "ui.old");
+    }
+    {
+        AppFolder app{"ui", "ui.old"};
+        CHECK(RecoverUi(app.path) && app.Ui() == "ui" && !fs::exists(app.path / L"ui.old"));
+    }
+    AppFolder app{"ui.new"};   // may be half copied
+    CHECK(!RecoverUi(app.path) && !fs::exists(app.path / L"ui"));
+}
+
+TEST(AFailedUpdateGoesBackToTheOldUi) {
+    {
+        AppFolder app{"ui.old", "ui.new"};
+        CHECK(RestoreOldUi(app.path) && app.Ui() == "ui.old");
+    }
+    {
+        AppFolder app{"ui", "ui.old"};   // it failed after the swap
+        CHECK(RestoreOldUi(app.path) && app.Ui() == "ui.old" && !fs::exists(app.path / L"ui.old"));
+    }
+    AppFolder app{"ui", "ui.new"};
+    CHECK(RestoreOldUi(app.path) && app.Ui() == "ui");
 }
 
 TEST(TextHelpers) {

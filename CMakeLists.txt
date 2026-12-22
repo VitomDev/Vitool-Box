@@ -16,12 +16,14 @@ add_link_options(/guard:cf /CETCOMPAT /OPT:REF /OPT:ICF)
 add_library(vitoolcore STATIC
     src/core/backup.cpp
     src/core/download.cpp
+    src/core/executable_swap.cpp
     src/core/json.cpp
     src/core/packages.cpp
     src/core/paths.cpp
     src/core/processes.cpp
     src/core/startup.cpp
     src/core/text.cpp
+    src/core/ui_folder.cpp
 )
 target_include_directories(vitoolcore PUBLIC src)
 target_link_libraries(vitoolcore PUBLIC advapi32 shell32 ole32 winhttp bcrypt)

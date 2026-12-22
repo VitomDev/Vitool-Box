@@ -5,7 +5,9 @@
 #include <WebView2.h>
 
 #include "app/hub_window.h"
+#include "core/paths.h"
 #include "core/startup.h"
+#include "core/ui_folder.h"
 
 namespace {
 
@@ -48,6 +50,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
         }
         return 1;
     }
+
+    // Missing only if an update was cut short, or for an instant while Setup
+    // swaps it: give Setup time to finish before stepping in.
+    std::error_code ignored;
+    for (int attempt = 0; attempt < 10 && !std::filesystem::exists(vitool::ExecutableDir() / L"ui", ignored); ++attempt) Sleep(100);
+    vitool::RecoverUi(vitool::ExecutableDir());
 
     vitool::HubWindow window;
     if (!window.Create(instance, background, mutex, commandLine ? commandLine : L"")) return 1;

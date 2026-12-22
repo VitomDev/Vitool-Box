@@ -10,11 +10,13 @@
 
 #include "app/resource.h"
 #include "core/backup.h"
+#include "core/executable_swap.h"
 #include "core/packages.h"
 #include "core/paths.h"
 #include "core/processes.h"
 #include "core/startup.h"
 #include "core/text.h"
+#include "core/ui_folder.h"
 #include "version.h"
 
 using Microsoft::WRL::Callback;
@@ -127,27 +129,6 @@ std::filesystem::path MovedExecutable() {
     return path += L".old";
 }
 
-// The copy of the executable that takes its place while it is moved.
-std::filesystem::path CopiedExecutable() {
-    auto path = OwnExecutable();
-    return path += L".new";
-}
-
-// Renames the running executable so the installer can write its own, and
-// leaves a copy in its place: if the update is cut off (a power cut, say),
-// there is still a Vitool Box to start. Returns an error key, with nothing
-// changed, if it can't.
-std::wstring MakeWayForUpdate() {
-    const auto own = OwnExecutable(), moved = MovedExecutable(), copy = CopiedExecutable();
-    if (!CopyFileW(own.c_str(), copy.c_str(), FALSE)) return L"saveFailed";
-    if (MoveFileExW(own.c_str(), moved.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        if (MoveFileExW(copy.c_str(), own.c_str(), MOVEFILE_WRITE_THROUGH)) return {};
-        MoveFileExW(moved.c_str(), own.c_str(), 0);
-    }
-    DeleteFileW(copy.c_str());
-    return L"saveFailed";
-}
-
 // Another Vitool Box process has its main window up.
 bool NewHubIsRunning() {
     struct Search { DWORD self; bool found; } search{GetCurrentProcessId(), false};
@@ -168,7 +149,6 @@ bool NewHubIsRunning() {
 }  // namespace
 
 bool HubWindow::Create(HINSTANCE instance, bool hidden, HANDLE instanceMutex, std::wstring_view commandLine) {
-    CleanDownloads();
     instanceMutex_ = instanceMutex;
     if (const auto at = commandLine.find(kUpdateErrorArgument); at != std::wstring_view::npos) {
         // Only an error key such as "smartAppControl" or "installerCode|5".
@@ -177,10 +157,18 @@ bool HubWindow::Create(HINSTANCE instance, bool hidden, HANDLE instanceMutex, st
             updateError_ += static_cast<char>(c);
         }
     }
-    // Left behind by the last self-update.
-    std::error_code ignored;
-    std::filesystem::remove(MovedExecutable(), ignored);
-    std::filesystem::remove(CopiedExecutable(), ignored);
+    // Left behind by the last self-update. Right after one, the old version is
+    // still closing and holds its file for a moment: keep trying for a while.
+    CleanDownloads();
+    std::thread([] {
+        std::error_code ignored;
+        std::filesystem::remove(ExecutableCopy(OwnExecutable()), ignored);
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            std::filesystem::remove(MovedExecutable(), ignored);
+            if (!std::filesystem::exists(MovedExecutable(), ignored)) break;
+            Sleep(1000);
+        }
+    }).detach();
     instance_ = instance;
     startedHidden_ = hidden;
     ApplyFirstRunDefaults();
@@ -628,8 +616,8 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     updateWindow_.Creep(75, 96, strings_["updInstall"]);
     // Let go of everything the installer replaces or waits for: the running
     // executable, the UI files and the single-instance mutex.
-    if (const auto error = MakeWayForUpdate(); !error.empty()) {
-        FinishSelfUpdate(false, error);
+    if (!MoveExecutableAside(OwnExecutable(), MovedExecutable())) {
+        FinishSelfUpdate(false, L"saveFailed");
         return;
     }
     if (controller_) controller_->Close();
@@ -662,8 +650,9 @@ void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     } else {
         // Put the old version back and start it again, telling it why so its
         // banner can explain (Smart App Control, for one, blocks the installer).
-        std::error_code ignored;
-        if (!std::filesystem::exists(OwnExecutable(), ignored)) MoveFileExW(MovedExecutable().c_str(), OwnExecutable().c_str(), 0);
+        // Setup may have written its executable, or even its UI, before failing.
+        RestoreExecutable(OwnExecutable(), MovedExecutable());
+        RestoreOldUi(ExecutableDir());
         const std::wstring arguments = std::wstring(kUpdateErrorArgument) + (error.empty() ? L"installerStart" : error);
         ShellExecuteW(nullptr, L"open", OwnExecutable().c_str(), arguments.c_str(), nullptr, SW_SHOWNORMAL);
     }
