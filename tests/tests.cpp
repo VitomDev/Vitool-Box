@@ -401,6 +401,14 @@ struct BackupSandbox {
     size_t Folders() {
         return std::distance(fs::directory_iterator(places.roaming), {}) + std::distance(fs::directory_iterator(places.local), {});
     }
+    // What was moved out of the way to put the data back.
+    size_t Asides() {
+        size_t count = 0;
+        for (const auto& folder : {places.roaming, places.local}) {
+            for (const auto& entry : fs::directory_iterator(folder)) count += entry.path().wstring().find(L" (interrupted restore ") != std::wstring::npos ? 1 : 0;
+        }
+        return count;
+    }
     BackupResult Backup() { return BackupSettings(apps, {}, zip, places); }
     RestoreResult Restore() { return RestoreSettings(zip, apps, places, nullptr, nullptr); }
 };
@@ -678,7 +686,10 @@ TEST(RestoreRollsBackWhenALaterStepFails) {
     box.registry.failFirstImport = true;
     auto result = box.Restore();
     CHECK(result.restored.empty() && result.kept.empty() && result.failed.size() == 1 && result.failed[0].error == L"restoreFailed");
-    CHECK(box.VaultIs("new") && box.Folders() == 2);
+    CHECK(box.VaultIs("new") && box.Folders() == 3);
+    // The folder that had taken its place is not deleted: the app may have used it.
+    CHECK(result.aside.size() == 1 && ReadFile(result.aside[0] / L"vault.dat") == "old");
+    fs::remove_all(result.aside[0]);
 
     // Without an export to go back to, the key is not touched.
     box.registry.failExport = true;
@@ -692,12 +703,12 @@ TEST(RestoreRollsBackWhenALaterStepFails) {
     CHECK(result.failed.size() == 1 && StartsWith(result.failed[0].error, L"restoreNotUndone|"));
     const fs::path file = result.failed[0].error.substr(wcslen(L"restoreNotUndone|"));
     CHECK(ReadFile(file).find("\"new\"") != std::string::npos);
-    CHECK(ReadFile(box.vault / L"vault.dat") == "new" && box.Folders() == 3);
+    CHECK(ReadFile(box.vault / L"vault.dat") == "new" && box.Folders() == 4 && box.Asides() == 1);
 
     // Once it can be, the next start does it.
     box.registry.failImport = false;
     const auto found = RecoverRestores(box.places);
-    CHECK((found.undone == Names{L"Vault-App"}) && found.pending.empty() && box.VaultIs("new") && box.Folders() == 2);
+    CHECK((found.undone == Names{L"Vault-App"}) && found.pending.empty() && box.VaultIs("new") && box.Folders() == 3 && box.Asides() == 1);
 }
 
 TEST(BothPathsAreGivenWhenNothingCanBePutBack) {
@@ -827,8 +838,14 @@ struct KillSandbox : BackupSandbox {
         }
         return false;
     }
+    bool Exists(const std::string& text) {
+        for (const auto& entry : fs::recursive_directory_iterator(root)) {
+            if (entry.is_regular_file() && ReadFile(entry.path()) == text) return true;
+        }
+        return false;
+    }
     bool NewKeyExists() {
-        if (registry.keys[L"Vault"] == "new") return true;
+        if (const auto key = registry.keys.find(L"Vault"); key != registry.keys.end() && key->second == "new") return true;
         for (const auto& entry : fs::directory_iterator(places.local)) {
             if (entry.path().extension() == L".reg" && ReadFile(entry.path()).find("\"new\"") != std::string::npos) return true;
         }
@@ -850,7 +867,7 @@ TEST(ARestoreKilledAnywhereIsPutBack) {
                 CHECK(box.VaultIs("old") && box.NewDataExists());   // it had ended, and the old data is told
             } else {
                 CHECK(box.VaultIs("new"));
-                CHECK(box.Folders() == 2 + found.aside.size() && fs::is_empty(box.places.journals));
+                CHECK(box.Folders() == 2 + box.Asides() && fs::is_empty(box.places.journals));
             }
             if (code == 0) break;
         }
@@ -908,6 +925,94 @@ TEST(DataUsedAfterACutIsNotReplaced) {
     CHECK(RecoverRestores(box.places).pending.empty() && fs::is_empty(box.places.journals));
 }
 
+TEST(NothingWrittenAfterACutIsLostWhateverItsDate) {
+    const auto longAgo = fs::file_time_type::clock::now() - std::chrono::hours(24 * 30);
+    for (int steps = 1;; ++steps) {
+        for (const bool replaced : {false, true}) {
+            KillSandbox box;
+            if (box.Kill(L"restore", steps) == 0) {
+                CHECK(steps > 8);
+                return;
+            }
+            // Copied from elsewhere, or with the clock set back.
+            const auto file = box.vault / (replaced ? L"vault.dat" : L"added.dat");
+            WriteFile(file, "since");
+            fs::last_write_time(file, longAgo);
+            // Where the data from before was not in its place, that is what it replaced.
+            const auto found = RecoverRestores(box.places);
+            CHECK(box.Exists("since") && (replaced || box.NewDataExists()) && found.leftovers.empty());
+            for (const auto& path : found.aside) CHECK(fs::exists(path));
+        }
+    }
+}
+
+TEST(AKeyChangedAfterACutStays) {
+    for (int steps = 1;; ++steps) {
+        KillSandbox box;
+        if (box.Kill(L"restore", steps) == 0) break;
+        const bool touched = box.registry.keys[L"Vault"] != "new";
+        box.registry.keys[L"Vault"] = "since";
+        const auto found = RecoverRestores(box.places);
+        CHECK(box.registry.keys[L"Vault"] == "since");
+        if (!found.finished.empty()) continue;
+        CHECK(ReadFile(box.vault / L"vault.dat") == "new");
+        // The old one is told, on each start, until the user has seen to it.
+        const auto isKey = [](const fs::path& path) { return path.extension() == L".reg" && ReadFile(path).find("\"new\"") != std::string::npos; };
+        CHECK(!touched || (found.pending.size() == 1 && isKey(found.pending[0]) && RecoverRestores(box.places).pending == found.pending));
+        for (const auto& path : found.pending) fs::remove(path);
+        CHECK(RecoverRestores(box.places).pending.empty() && box.registry.keys[L"Vault"] == "since" && fs::is_empty(box.places.journals));
+    }
+}
+
+TEST(OnlyOurOwnJournalsAreFollowed) {
+    KillSandbox box;
+    KillAfterFolder(box);
+    const auto file = box.places.journals / L"Vault-App.txt";
+    const auto journal = ReadFile(file);
+    const auto files = [&] {
+        std::vector<fs::path> all;
+        for (const auto& entry : fs::recursive_directory_iterator(box.places.local)) all.push_back(entry.path());
+        return all;
+    };
+    const auto before = files();
+    const auto documents = box.root / L"Documents";
+    WriteFile(documents / L"thesis.txt", "x");
+    const auto text = [](const fs::path& path) { return WideToUtf8(path.wstring()); };
+    const auto target = text(box.vault);
+    const auto with = [&](const std::string& from, const std::string& to) {
+        auto changed = journal;
+        const auto at = changed.find(from);
+        CHECK(at != std::string::npos);
+        return changed.replace(at, from.size(), to);
+    };
+    const std::string date = " (before restore 2026-12-22 10.00.00)";
+    const auto folder = [&](const std::string& a, const std::string& b, const std::string& c) {
+        return "vitool-restore 1\napp\t{00000000-0000-0000-0000-000000000001}\tVault-App\ntime\t1\nfolder\t" + a + "\t" + b + "\t" + c + "\nbegin\nnone\t0\n";
+    };
+    for (const auto& bad : {
+             folder(target, text(documents), target + date), folder(text(documents), text(documents) + ".vitool-restoring", text(documents) + date),
+             folder(target, target + ".vitool-restoring", text(documents)), folder(target, target + ".vitool-restoring\\..\\Vault", target + date),
+             folder(target, target, target + date), folder(target, ".", target + date), folder("", "", ""),
+             folder(target, target + ".vitool-restoring", target + " (before restore x)"), folder(target, target + ".vitool-restoring x", target + date),
+             folder(target + "\\sub", target + "\\sub.vitool-restoring", target + "\\sub" + date),
+             folder(text(box.places.local / L".."), text(box.places.local / L"..") + ".vitool-restoring", text(box.places.local / L"..") + date),
+             with("\tVault-App\n", "\tNotes-App\n"), with("{0000", "{zzzz"), with("vitool-restore 1", "vitool-restore 2"),
+             journal + "aside\t0\t" + text(documents) + "\n", journal + "none\tx\n"}) {
+        WriteFile(file, bad);
+        const auto found = RecoverRestores(box.places);
+        CHECK(found.undone.empty() && found.aside.empty() && files() == before && ReadFile(documents / L"thesis.txt") == "x");
+        CHECK(ReadFile(file) == bad);
+    }
+    // One that is being used is left to its owner.
+    WriteFile(file, journal);
+    {
+        LockedFile lock(file);
+        const auto found = RecoverRestores(box.places);
+        CHECK(found.undone.empty() && found.pending.empty() && files() == before);
+    }
+    CHECK(RecoverRestores(box.places).undone.size() == 1 && box.VaultIs("new"));
+}
+
 TEST(NothingIsPutBackUnderAnOpenApp) {
     KillSandbox box;
     KillAfterFolder(box);
@@ -945,25 +1050,28 @@ TEST(CutRestoresWithoutAJournalGoByTheirNames) {
 TEST(AJournalCutWhileItWasWrittenIsRead) {
     BackupSandbox box;
     const auto file = box.places.journals / L"App.txt";
+    const auto folder = box.places.roaming / L"\u65e5 a";
     {
         RestoreJournal journal;
+        journal.app = L"App";
         journal.appId = L"{00000000-0000-0000-0000-000000000001}";
-        journal.steps.push_back({box.root / L"\u65e5 a", box.root / L"b", box.root / L"c", {}});
-        journal.steps.push_back({{}, {}, box.root / L"d.reg", L"Key"});
-        CHECK(journal.Create(file) && journal.Begin() && journal.HadNone(0) && journal.Exported(1));
+        auto fresh = folder, previous = folder;
+        journal.steps.push_back({folder, fresh += L".vitool-restoring 2", previous += L" (before restore 2026-12-22 10.00.00 3)"});
+        journal.steps.push_back({{}, {}, box.places.local / L"Key (before restore 2026-12-22 10.00.00).reg", L"Key"});
+        CHECK(journal.Create(file, box.places.roaming, box.places.local) && journal.Begin() && journal.HadNone(0) && journal.Exported(1));
     }
     const auto text = ReadFile(file);
     WriteFile(file, text + "undone\t");   // cut here
     {
-        auto journal = RestoreJournal::Open(file);
-        CHECK(journal && journal->begun && !journal->done && journal->steps.size() == 2 && journal->steps[0].target == box.root / L"\u65e5 a");
+        auto journal = RestoreJournal::Open(file, box.places.roaming, box.places.local);
+        CHECK(journal && journal->begun && !journal->done && journal->steps.size() == 2 && journal->steps[0].target == folder);
         CHECK(journal->steps[0].hadNone && journal->steps[1].exported && journal->steps[1].key == L"Key" && !journal->steps[1].undone);
         CHECK(journal->Undone(1));
     }
     CHECK(ReadFile(file) == text + "undone\t1\n");
     for (const char* damaged : {"", "x", "x\n", "vitool-restore 1\nnone\t0\n", "vitool-restore 1\nwhat\n"}) {
         WriteFile(file, damaged);
-        CHECK(!RestoreJournal::Open(file));
+        CHECK(!RestoreJournal::Open(file, box.places.roaming, box.places.local));
         CHECK(RecoverRestores(box.places).pending.empty() && box.VaultIs("old"));
     }
 }
