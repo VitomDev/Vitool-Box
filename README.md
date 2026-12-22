@@ -78,7 +78,7 @@ Without Smart App Control, SmartScreen may show "Windows protected your PC" the 
 - **Update notifications** (on with Start with Windows): a Windows notification when your apps have updates. The icon also gets a dot
 - **Install updates in the background** (off by default, needs Start with Windows): while Vitool Box waits in the notification area, it installs your apps' updates by itself and lets you know. Apps you have open are left for later
 - **Update everything when Vitool Box opens** (off by default): installs your apps' updates each time you open Vitool Box. Vitool Box itself is always updated by hand, from its banner
-- **Settings backup**: **Back up…** saves the settings of your apps, and the list of the ones installed, to a `.zip`; **Restore…** puts the settings back (open apps are closed and started again) and offers to install the apps that are missing
+- **Settings backup**: **Back up…** saves the settings of your apps, and the list of the ones installed, to a `.zip`; **Restore…** shows the apps in the backup and puts back the ones you tick (open apps are closed and started again), then offers to install the apps that are missing. Apps that bring data, such as passwords or history, start unticked because that data goes back to the day of the backup; what was there before is kept next to it, in a folder named "(before restore …)"
 
 Some apps (like Iris Image) install for all users, so Windows asks for administrator permission when you turn them on.
 

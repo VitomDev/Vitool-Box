@@ -15,6 +15,8 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -182,65 +184,313 @@ TEST(RestoredRegistryFilesAreChecked) {
     CHECK(!RegFileOnlyTouches(L"[HKEY_CURRENT_USER\\Software\\Vela System Monitor]\r\n", key));
 }
 
-// Round trip through a real archive with tar.exe and reg.exe, on a test
-// registry key and a test folder in %LOCALAPPDATA%.
+// The registry, in memory: an exported key is a .reg file with one value.
+class FakeRegistry : public RegistryStore {
+public:
+    std::map<std::wstring, std::string> keys;
+    bool failImport = false;       // every import fails...
+    bool failFirstImport = false;  // ...or only the next one
+    bool failExport = false;
+
+    Presence Find(const std::wstring& name) override { return keys.count(name) ? Presence::Present : Presence::Missing; }
+    bool Export(const std::wstring& name, const fs::path& file) override {
+        if (failExport) return false;
+        std::ofstream(file, std::ios::binary) << "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\" << WideToUtf8(name)
+                                              << "]\r\n\"Value\"=\"" << keys.at(name) << "\"\r\n";
+        return true;
+    }
+    bool Import(const fs::path& file) override {
+        if (failImport || failFirstImport) {
+            failFirstImport = false;
+            return false;
+        }
+        std::ifstream input(file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        const std::string root = "[HKEY_CURRENT_USER\\Software\\";
+        const auto name = text.find(root) + root.size();
+        const auto value = text.find("\"Value\"=\"") + 9;
+        keys[Utf8ToWide(text.substr(name, text.find(']', name) - name))] = text.substr(value, text.find('"', value) - value);
+        return true;
+    }
+    bool Remove(const std::wstring& name) override {
+        keys.erase(name);
+        return true;
+    }
+};
+
+void WriteFile(const fs::path& file, const std::string& text) {
+    fs::create_directories(file.parent_path());
+    std::ofstream(file, std::ios::binary) << text;
+}
+
+std::string ReadFile(const fs::path& file) {
+    std::ifstream input(file, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+}
+
+// Keeps a file open with nothing shared, as an app that is using it.
+class LockedFile {
+public:
+    explicit LockedFile(const fs::path& file) : handle_(CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+    ~LockedFile() { Close(); }
+    LockedFile(const LockedFile&) = delete;
+    LockedFile& operator=(const LockedFile&) = delete;
+    void Close() {
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+    }
+
+private:
+    HANDLE handle_;
+};
+
+// Backups and restores on folders of their own, with nothing of the user's PC:
+// "Vault" has a folder and a key, "Notes" a folder and "Meter" only a key.
+struct BackupSandbox {
+    fs::path root = fs::temp_directory_path() / (L"vitoolbox-backup-test-" + std::to_wstring(GetCurrentProcessId()));
+    FakeRegistry registry;
+    BackupPlaces places{root / L"Roaming", root / L"Local", root / L"staging", &registry};
+    fs::path zip = root / L"backup.zip";
+    fs::path vault = places.local / L"Vault";
+    fs::path notes = places.roaming / L"Notes";
+    std::vector<BackupApp> apps{
+        {L"Vault-App", L"{00000000-0000-0000-0000-000000000001}", L"", {L"%LOCALAPPDATA%\\Vault", L"HKCU\\Software\\Vault"}},
+        {L"Notes-App", L"{00000000-0000-0000-0000-000000000002}", L"", {L"%APPDATA%\\Notes"}},
+        {L"Meter-App", L"{00000000-0000-0000-0000-000000000003}", L"", {L"HKCU\\Software\\Meter"}},
+    };
+
+    BackupSandbox() {
+        fs::remove_all(root);
+        fs::create_directories(places.roaming);
+        fs::create_directories(places.local);
+        Write("old");
+    }
+    ~BackupSandbox() {
+        std::error_code ignored;
+        fs::remove_all(root, ignored);
+    }
+
+    void Write(const std::string& text) {
+        WriteFile(vault / L"vault.dat", text);
+        WriteFile(vault / L"sub" / L"extra.dat", text);
+        WriteFile(notes / L"caf\u00e9.txt", text);
+        registry.keys[L"Vault"] = text;
+        registry.keys[L"Meter"] = text;
+    }
+    bool VaultIs(const std::string& text) {
+        return ReadFile(vault / L"vault.dat") == text && ReadFile(vault / L"sub" / L"extra.dat") == text && registry.keys[L"Vault"] == text;
+    }
+    bool NotesAre(const std::string& text) { return ReadFile(notes / L"caf\u00e9.txt") == text; }
+    // Entries in Roaming and Local: 2 when nothing was left over.
+    size_t Folders() {
+        return std::distance(fs::directory_iterator(places.roaming), {}) + std::distance(fs::directory_iterator(places.local), {});
+    }
+    BackupResult Backup() { return BackupSettings(apps, {}, zip, places); }
+    RestoreResult Restore() { return RestoreSettings(zip, apps, places, nullptr, nullptr); }
+};
+
+using Names = std::vector<std::wstring>;
+
 TEST(SettingsBackupRoundTrip) {
-    const wchar_t* key = L"Software\\VitoolBox Backup Test";
-    wchar_t localAppData[MAX_PATH];
-    GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
-    const auto folder = fs::path(localAppData) / L"VitoolBox Backup Test";
-    const auto zip = fs::temp_directory_path() / L"vitoolbox-backup-test.zip";
-    const DWORD value = 42;
-    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"Answer", REG_DWORD, &value, sizeof(value));
-    fs::create_directories(folder / L"sub");
-    std::ofstream(folder / L"sub" / L"notes.txt") << "hello";
+    BackupSandbox box;
+    const Names installed{L"{9E3B6A14-2C7D-4F58-B1A9-6D0E8F2C4B37}", L"not an AppId", L"{11111111-2222-3333-4444-555555555555}"};
+    const auto saved = BackupSettings(box.apps, installed, box.zip, box.places);
+    CHECK(saved.error.empty() && saved.failed.empty());
+    CHECK((saved.saved == Names{L"Vault-App", L"Notes-App", L"Meter-App"}));
 
-    const std::vector<BackupApp> apps{{L"TestApp", L"{00000000-0000-0000-0000-000000000000}", L"",
-                                       {L"%LOCALAPPDATA%\\VitoolBox Backup Test", L"HKCU\\Software\\VitoolBox Backup Test"}}};
-    const std::vector<std::wstring> installedNow{L"{9E3B6A14-2C7D-4F58-B1A9-6D0E8F2C4B37}", L"not an AppId",
-                                                 L"{11111111-2222-3333-4444-555555555555}"};
-    std::vector<std::wstring> saved;
-    CHECK(BackupSettings(apps, installedNow, zip, saved).empty());
-    CHECK(saved.size() == 1);
+    const auto contents = InspectBackup(box.zip, box.apps, box.places);
+    CHECK(contents.error.empty() && contents.apps == saved.saved);
+    CHECK((contents.withData == Names{L"Vault-App", L"Notes-App"}));
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const long long nowMs = static_cast<long long>(ULARGE_INTEGER{{now.dwLowDateTime, now.dwHighDateTime}}.QuadPart / 10000) - 11644473600000LL;
+    CHECK(contents.madeAt > nowMs - 60000 && contents.madeAt < nowMs + 60000);
+    CHECK(box.VaultIs("old") && box.Folders() == 2);
 
-    RegDeleteTreeW(HKEY_CURRENT_USER, key);
-    fs::remove_all(folder);
+    box.Write("new");
+    WriteFile(box.vault / L"added later.dat", "x");
     int before = 0, after = 0;
-    std::vector<std::wstring> restored;
-    std::vector<std::wstring> installedThen;
-    CHECK(RestoreSettings(zip, apps, [&](const BackupApp&) { ++before; }, [&](const BackupApp&) { ++after; }, restored, installedThen).empty());
-    CHECK(restored.size() == 1 && before == 1 && after == 1);
-    CHECK(installedThen.size() == 2 && installedThen[0] == installedNow[0] && installedThen[1] == installedNow[2]);
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return true; }, [&](const BackupApp&) { ++after; });
+    CHECK(result.error.empty() && result.failed.empty() && result.restored == saved.saved);
+    CHECK(before == 3 && after == 3);
+    CHECK(box.VaultIs("old") && box.NotesAre("old") && box.registry.keys[L"Meter"] == "old");
+    CHECK(!fs::exists(box.vault / L"added later.dat"));
+    CHECK(result.installed.size() == 2 && result.installed[0] == installed[0] && result.installed[1] == installed[2]);
 
-    DWORD read = 0;
-    DWORD size = sizeof(read);
-    CHECK(RegGetValueW(HKEY_CURRENT_USER, key, L"Answer", RRF_RT_REG_DWORD, nullptr, &read, &size) == ERROR_SUCCESS && read == 42);
-    std::string text;
-    std::ifstream(folder / L"sub" / L"notes.txt") >> text;
-    CHECK(text == "hello");
+    // The data from before is kept: the vault's folder and key, and the notes.
+    CHECK(result.kept.size() == 3 && box.Folders() == 5);
+    CHECK(ReadFile(result.kept[0] / L"vault.dat") == "new" && fs::exists(result.kept[0] / L"added later.dat"));
+    CHECK(ReadFile(result.kept[1]).find("\"new\"") != std::string::npos);
+    CHECK(ReadFile(result.kept[2] / L"caf\u00e9.txt") == "new");
+    CHECK(fs::is_empty(box.places.staging));
 
-    std::vector<std::wstring> none;
-    std::vector<std::wstring> noneInstalled;
-    CHECK(RestoreSettings(folder / L"sub" / L"notes.txt", apps, nullptr, nullptr, none, noneInstalled) == L"notABackup");
+    CHECK(FolderSize(box.vault) == 6);
+    CHECK(FolderSize(box.root / L"missing") == 0);
+}
 
-    CHECK(FolderSize(folder) == 5);
-    CHECK(FolderSize(folder / L"missing") == 0);
+TEST(RestoreOnANewPcKeepsNothingAside) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    fs::remove_all(box.vault);
+    fs::remove_all(box.notes);
+    box.registry.keys.clear();
+    const auto result = box.Restore();
+    CHECK(result.restored.size() == 3 && result.failed.empty() && result.kept.empty());
+    CHECK(box.VaultIs("old") && box.NotesAre("old") && box.Folders() == 2);
+}
 
-    // Only the list of installed apps, with no settings found: still a backup.
-    RegDeleteTreeW(HKEY_CURRENT_USER, key);
-    fs::remove_all(folder);
-    saved.clear();
-    CHECK(BackupSettings(apps, installedNow, zip, saved).empty());
-    CHECK(saved.empty());
-    restored.clear();
-    installedThen.clear();
-    CHECK(RestoreSettings(zip, apps, nullptr, nullptr, restored, installedThen).empty());
-    CHECK(restored.empty() && installedThen.size() == 2);
-    CHECK(BackupSettings(apps, {}, zip, saved) == L"nothingToBackup");
+TEST(BackupsThatAreNotOurs) {
+    BackupSandbox box;
+    WriteFile(box.root / L"other.zip", "not a zip");
+    CHECK(RestoreSettings(box.root / L"other.zip", box.apps, box.places, nullptr, nullptr).error == L"notABackup");
+    CHECK(InspectBackup(box.root / L"other.zip", box.apps, box.places).error == L"notABackup");
+    CHECK(box.VaultIs("old") && box.Folders() == 2);
+}
 
-    RegDeleteTreeW(HKEY_CURRENT_USER, key);
-    fs::remove_all(folder);
-    fs::remove(zip);
+TEST(BackupOfOnlyTheInstalledList) {
+    BackupSandbox box;
+    fs::remove_all(box.vault);
+    fs::remove_all(box.notes);
+    box.registry.keys.clear();
+    CHECK(box.Backup().error == L"nothingToBackup" && !fs::exists(box.zip));
+    const auto saved = BackupSettings(box.apps, {L"{11111111-2222-3333-4444-555555555555}"}, box.zip, box.places);
+    CHECK(saved.error.empty() && saved.saved.empty());
+    CHECK(InspectBackup(box.zip, box.apps, box.places).apps.empty());
+    const auto result = box.Restore();
+    CHECK(result.error.empty() && result.restored.empty() && result.installed.size() == 1);
+}
+
+TEST(RestoreWithALockedFileChangesNothing) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    LockedFile lock(box.vault / L"sub" / L"extra.dat");
+    int after = 0;
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, nullptr, [&](const BackupApp&) { ++after; });
+    lock.Close();
+    CHECK(result.failed.size() == 1 && result.failed[0].app == L"Vault-App" && result.failed[0].error == L"restoreFailed");
+    CHECK(box.VaultIs("new"));
+    // The others go on, and the one that failed is started again too.
+    CHECK((result.restored == Names{L"Notes-App", L"Meter-App"}) && box.NotesAre("old") && after == 3);
+    CHECK(result.kept.size() == 1 && box.Folders() == 3);
+}
+
+TEST(RestoreRollsBackWhenALaterStepFails) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    box.apps.resize(1);
+    // The folder is already the old one when the key can't be imported.
+    box.registry.failFirstImport = true;
+    auto result = box.Restore();
+    CHECK(result.restored.empty() && result.kept.empty() && result.failed.size() == 1 && result.failed[0].error == L"restoreFailed");
+    CHECK(box.VaultIs("new") && box.Folders() == 2);
+
+    // Without an export to go back to, the key is not touched.
+    box.registry.failExport = true;
+    result = box.Restore();
+    CHECK(result.failed.size() == 1 && box.VaultIs("new") && box.Folders() == 2);
+    box.registry.failExport = false;
+
+    // Not even the old key can be put back: the folder is, and the export stays.
+    box.registry.failImport = true;
+    result = box.Restore();
+    CHECK(result.failed.size() == 1 && StartsWith(result.failed[0].error, L"restoreNotUndone|"));
+    const fs::path file = result.failed[0].error.substr(wcslen(L"restoreNotUndone|"));
+    CHECK(ReadFile(file).find("\"new\"") != std::string::npos);
+    CHECK(ReadFile(box.vault / L"vault.dat") == "new" && box.Folders() == 3);
+}
+
+TEST(RestoreThatCannotCopyChangesNothing) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    // The copy stops halfway: one of the files it writes can't be created.
+    WriteFile(box.places.local / L"Vault.vitool-restoring" / L"vault.dat", "stale");
+    LockedFile lock(box.places.local / L"Vault.vitool-restoring" / L"vault.dat");
+    int before = 0;
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return true; }, nullptr);
+    lock.Close();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreFailed" && before == 2);
+    CHECK(box.VaultIs("new"));
+
+    // And if the copy is gone when its turn comes, the current folder comes back.
+    box.apps.resize(1);
+    const auto lost = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) {
+        fs::remove_all(box.places.local / L"Vault.vitool-restoring");
+        return true;
+    }, nullptr);
+    CHECK(lost.failed.size() == 1 && lost.failed[0].error == L"restoreFailed" && lost.kept.empty());
+    CHECK(box.VaultIs("new"));
+}
+
+TEST(AppsThatStayOpenAreSkipped) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    int after = 0;
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [](const BackupApp& app) { return app.name != L"Vault-App"; },
+                                        [&](const BackupApp&) { ++after; });
+    CHECK(result.failed.size() == 1 && result.failed[0].app == L"Vault-App" && result.failed[0].error == L"closeFailed");
+    CHECK(box.VaultIs("new") && box.NotesAre("old") && after == 2 && result.restored.size() == 2);
+}
+
+TEST(RestoringAPartialBackupKeepsTheCurrentData) {
+    // As older versions left them: a file was locked and the rest went in.
+    BackupSandbox box;
+    fs::remove(box.vault / L"sub" / L"extra.dat");
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    const auto result = box.Restore();
+    CHECK(result.restored.size() == 3 && !fs::exists(box.vault / L"sub" / L"extra.dat"));
+    CHECK(ReadFile(result.kept[0] / L"sub" / L"extra.dat") == "new" && ReadFile(result.kept[0] / L"vault.dat") == "new");
+}
+
+TEST(RegistryFilesOfOtherKeysAreRefused) {
+    BackupSandbox box;
+    const auto archive = box.root / L"made up";
+    WriteFile(archive / L"vitool-backup.txt", "x");
+    WriteFile(archive / L"Vault-App" / L"LOCALAPPDATA" / L"Vault" / L"vault.dat", "evil");
+    WriteFile(archive / L"Vault-App" / L"registry" / L"Vault.reg", "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Other]\r\n");
+    std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
+    CHECK(_wsystem(command.c_str()) == 0);
+    const auto result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreInvalid" && box.VaultIs("old"));
+}
+
+TEST(AppsThatCannotBeCopiedAreLeftOutOfTheBackup) {
+    BackupSandbox box;
+    LockedFile lock(box.vault / L"vault.dat");
+    const auto partial = box.Backup();
+    CHECK(partial.error.empty() && (partial.failed == Names{L"Vault-App"}) && (partial.saved == Names{L"Notes-App", L"Meter-App"}));
+    CHECK((InspectBackup(box.zip, box.apps, box.places).apps == partial.saved));
+
+    // A backup that is already there may have that app: it stays.
+    const auto size = fs::file_size(box.zip);
+    const auto time = fs::last_write_time(box.zip);
+    const auto again = box.Backup();
+    CHECK(again.error == L"backupIncomplete" && again.saved.empty() && (again.failed == Names{L"Vault-App"}));
+    CHECK(fs::file_size(box.zip) == size && fs::last_write_time(box.zip) == time);
+
+    // Complete, it takes its place.
+    lock.Close();
+    CHECK(box.Backup().saved.size() == 3);
+    CHECK(InspectBackup(box.zip, box.apps, box.places).apps.size() == 3);
+}
+
+TEST(AnOldBackupStaysWhenTheNewOneCannotReplaceIt) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    const auto old = ReadFile(box.zip);
+    box.Write("new");
+    {
+        LockedFile lock(box.zip);
+        const auto result = box.Backup();
+        CHECK(result.error == L"backupFailed" && result.saved.empty());
+    }
+    CHECK(ReadFile(box.zip) == old);
+    // Local, Roaming, staging and the backup: no unfinished file is left.
+    CHECK(std::distance(fs::directory_iterator(box.root), {}) == 4);
 }
 
 TEST(TextHelpers) {

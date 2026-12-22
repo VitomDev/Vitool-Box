@@ -3,6 +3,11 @@
 //   "%APPDATA%\Name", "%LOCALAPPDATA%\Name"  a folder
 //   "HKCU\Software\Name"                     a registry key
 // The archive is made and read with Windows' own tar.exe and reg.exe.
+//
+// Those folders can hold data that exists nowhere else (a password vault, a
+// history), so neither side ever leaves it half done: a backup only replaces
+// an older file once it is complete, and a restore moves the current data
+// aside, keeps it, and puts it back if anything fails.
 #pragma once
 
 #include <filesystem>
@@ -19,6 +24,55 @@ struct BackupApp {
     std::vector<std::wstring> entries;
 };
 
+// The keys under HKCU\Software. The tests use one in memory.
+class RegistryStore {
+public:
+    enum class Presence { Missing, Present, Unknown };
+    virtual ~RegistryStore() = default;
+    virtual Presence Find(const std::wstring& name) = 0;
+    virtual bool Export(const std::wstring& name, const std::filesystem::path& file) = 0;
+    virtual bool Import(const std::filesystem::path& file) = 0;
+    // The key and everything in it. A key that is not there counts as removed.
+    virtual bool Remove(const std::wstring& name) = 0;
+};
+
+// Where the settings live. The tests use folders of their own.
+struct BackupPlaces {
+    std::filesystem::path roaming;
+    std::filesystem::path local;
+    std::filesystem::path staging;   // emptied on every use
+    RegistryStore* registry = nullptr;
+};
+BackupPlaces UserPlaces();
+
+// An app that was left out, and why (an error key for the UI).
+struct AppProblem {
+    std::wstring app;
+    std::wstring error;
+};
+
+struct BackupResult {
+    std::wstring error;               // empty on success, otherwise an error key for the UI
+    std::vector<std::wstring> saved;
+    std::vector<std::wstring> failed; // apps with settings that could not be copied
+};
+
+struct BackupContents {
+    std::wstring error;
+    std::vector<std::wstring> apps;
+    std::vector<std::wstring> withData;   // the ones that bring a folder, not just registry settings
+    std::vector<std::wstring> installed;  // the AppIds the archive lists (none in older backups)
+    long long madeAt = 0;                 // Unix time in milliseconds, 0 if unknown
+};
+
+struct RestoreResult {
+    std::wstring error;
+    std::vector<std::wstring> restored;
+    std::vector<AppProblem> failed;               // left as they were before the restore
+    std::vector<std::filesystem::path> kept;      // the data from before the restore
+    std::vector<std::wstring> installed;
+};
+
 bool IsValidSettingsEntry(std::wstring_view entry);
 
 // "name\tappId\texe\tentry\tentry\nname\t..." as sent by the UI. Apps or entries
@@ -28,16 +82,19 @@ std::vector<BackupApp> ParseBackupSpec(std::wstring_view spec);
 // Whether a .reg file only writes to (or deletes) the key and its subkeys.
 bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key);
 
-// Both return an empty string on success, otherwise an error key for the UI.
 // installed: the AppIds of the apps installed now, kept in the archive so a
 // restore on another PC can install them too.
-std::wstring BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed,
-                            const std::filesystem::path& zip, std::vector<std::wstring>& saved);
-// before() runs ahead of restoring each app (to close it), after() once it is
-// done. installed: the AppIds the archive lists (none in older backups).
-std::wstring RestoreSettings(const std::filesystem::path& zip, const std::vector<BackupApp>& apps,
-                             const std::function<void(const BackupApp&)>& before,
-                             const std::function<void(const BackupApp&)>& after, std::vector<std::wstring>& restored,
-                             std::vector<std::wstring>& installed);
+BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed,
+                            const std::filesystem::path& zip, const BackupPlaces& places);
+
+// Which of the apps the archive has settings for. Changes nothing.
+BackupContents InspectBackup(const std::filesystem::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places);
+
+// before() runs right before an app's settings are replaced (to close it) and
+// returns whether it is safe to go on; after() runs once the app is done,
+// restored or not, if before() said yes.
+RestoreResult RestoreSettings(const std::filesystem::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places,
+                              const std::function<bool(const BackupApp&)>& before,
+                              const std::function<void(const BackupApp&)>& after);
 
 }  // namespace vitool

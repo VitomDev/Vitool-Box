@@ -30,6 +30,7 @@ constexpr UINT WM_APP_TRAY = WM_APP + 4;
 constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 5;
 constexpr UINT WM_APP_UPDATE_DOWNLOADED = WM_APP + 6;
 constexpr UINT WM_APP_UPDATE_INSTALLED = WM_APP + 7;
+constexpr UINT WM_APP_BACKUP_DONE = WM_APP + 8;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1;
 constexpr UINT kMenuCheck = 2;
@@ -299,6 +300,10 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_APP_OPERATION_DONE:
             --runningOperations_;
             return 0;
+        case WM_APP_BACKUP_DONE:
+            --runningOperations_;
+            backupRunning_ = false;
+            return 0;
         case WM_APP_QUIT_FOR_UPDATE:
             DestroyWindow(window_);
             return 0;
@@ -518,8 +523,12 @@ void HubWindow::OnWebMessage(const std::string& json) {
             PosterFor(window)(R"({"type":"size","appId":)" + JsonQuote(appId) + R"(,"bytes":")" +
                               std::to_string(FolderSize(installed->location)) + "\"}");
         }).detach();
-    } else if (type == "backup" || type == "restore") {
-        StartBackup(Field(*message, "spec"), Field(*message, "installed"), type == "restore");
+    } else if (type == "backup") {
+        StartBackup(Field(*message, "spec"), Field(*message, "installed"));
+    } else if (type == "restore") {
+        OpenBackup(Field(*message, "spec"));
+    } else if (type == "restoreApps") {
+        StartRestore(Field(*message, "spec"));
     } else if (type == "openUrl") {
         OpenInBrowser(Utf8ToWide(Field(*message, "url")));
     }
@@ -662,56 +671,94 @@ void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     }).detach();
 }
 
-void HubWindow::StartBackup(const std::string& spec, const std::string& installedIds, bool restore) {
-    const std::string type = restore ? "restoreDone" : "backupDone";
+void HubWindow::StartBackup(const std::string& spec, const std::string& installedIds) {
+    if (backupRunning_ || selfUpdating_) return;
+    backupRunning_ = true;
     SYSTEMTIME now{};
     GetLocalTime(&now);
     wchar_t name[64];
     swprintf_s(name, L"Vitool Box settings %04u-%02u-%02u.zip", now.wYear, now.wMonth, now.wDay);
-    const auto zip = PickZip(window_, !restore, name);
+    const auto zip = PickZip(window_, true, name);
     if (zip.empty()) {
-        Post(R"({"type":)" + JsonQuote(type) + R"(,"error":"","apps":"","cancelled":"1"})");
+        backupRunning_ = false;
+        Post(R"({"type":"backupDone","cancelled":"1"})");
         return;
     }
     ++runningOperations_;
     HWND window = window_;
     std::thread([=] {
-        const auto apps = ParseBackupSpec(Utf8ToWide(spec));
-        std::vector<std::wstring> done;
-        std::vector<std::wstring> listed;
-        std::wstring error;
-        if (!restore) {
-            // "installed" is a comma-separated list of AppIds.
-            const auto ids = Utf8ToWide(installedIds);
-            for (size_t start = 0; start < ids.size();) {
-                auto end = ids.find(L',', start);
-                if (end == std::wstring::npos) end = ids.size();
-                listed.push_back(ids.substr(start, end - start));
-                start = end + 1;
-            }
-            error = BackupSettings(apps, listed, zip, done);
-            listed.clear();
-        } else {
-            // An open app would write its old settings back when it quits:
-            // close it first and start it again afterwards.
-            bool reopen = false;
-            error = RestoreSettings(zip, apps,
-                [&](const BackupApp& app) {
-                    const auto installed = FindInstalled(app.appId);
-                    reopen = installed && IsRunningFrom(installed->location) && CloseProgramsIn(installed->location);
-                },
-                [&](const BackupApp& app) {
-                    const auto installed = FindInstalled(app.appId);
-                    if (!reopen || !installed || app.exe.empty()) return;
-                    const auto program = installed->location / app.exe;
-                    ShellExecuteW(nullptr, L"open", program.c_str(), nullptr, installed->location.c_str(), SW_SHOWNORMAL);
-                },
-                done, listed);
+        // "installed" is a comma-separated list of AppIds.
+        std::vector<std::wstring> installed;
+        const auto ids = Utf8ToWide(installedIds);
+        for (size_t start = 0; start < ids.size();) {
+            auto end = ids.find(L',', start);
+            if (end == std::wstring::npos) end = ids.size();
+            installed.push_back(ids.substr(start, end - start));
+            start = end + 1;
         }
-        PosterFor(window)(R"({"type":)" + JsonQuote(type) + R"(,"error":)" + JsonQuote(WideToUtf8(error)) + R"(,"apps":)" +
-                          JsonQuote(JoinUtf8(done)) + R"(,"installed":)" + JsonQuote(JoinUtf8(listed)) + "}");
-        PostMessageW(window, WM_APP_OPERATION_DONE, 0, 0);
+        const auto result = BackupSettings(ParseBackupSpec(Utf8ToWide(spec)), installed, zip, UserPlaces());
+        PosterFor(window)(R"({"type":"backupDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
+                          JsonQuote(JoinUtf8(result.saved)) + R"(,"failed":)" + JsonQuote(JoinUtf8(result.failed)) + "}");
+        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
     }).detach();
+}
+
+void HubWindow::OpenBackup(const std::string& spec) {
+    if (backupRunning_ || selfUpdating_) return;
+    backupRunning_ = true;
+    restoreZip_ = PickZip(window_, false, L"");
+    if (restoreZip_.empty()) {
+        backupRunning_ = false;
+        Post(R"({"type":"restoreFound","cancelled":"1"})");
+        return;
+    }
+    ++runningOperations_;
+    HWND window = window_;
+    std::thread([window, spec, zip = restoreZip_] {
+        const auto contents = InspectBackup(zip, ParseBackupSpec(Utf8ToWide(spec)), UserPlaces());
+        // First, so the answer finds it over.
+        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
+        PosterFor(window)(R"({"type":"restoreFound","error":)" + JsonQuote(WideToUtf8(contents.error)) + R"(,"apps":)" +
+                          JsonQuote(JoinUtf8(contents.apps)) + R"(,"data":)" + JsonQuote(JoinUtf8(contents.withData)) + R"(,"installed":)" +
+                          JsonQuote(JoinUtf8(contents.installed)) + R"(,"date":")" + std::to_string(contents.madeAt) + "\"}");
+    }).detach();
+}
+
+void HubWindow::StartRestore(const std::string& spec) {
+    if (backupRunning_ || selfUpdating_ || restoreZip_.empty()) {
+        Post(R"({"type":"restoreDone","error":"unknown"})");
+        return;
+    }
+    backupRunning_ = true;
+    ++runningOperations_;
+    HWND window = window_;
+    std::thread([window, spec, zip = std::move(restoreZip_)] {
+        // An open app would write its old settings back when it quits: close it
+        // first and start it again afterwards. One that stays open is left alone.
+        bool reopen = false;
+        const auto result = RestoreSettings(zip, ParseBackupSpec(Utf8ToWide(spec)), UserPlaces(),
+            [&](const BackupApp& app) {
+                const auto installed = FindInstalled(app.appId);
+                reopen = installed && IsRunningFrom(installed->location);
+                return !reopen || CloseProgramsIn(installed->location);
+            },
+            [&](const BackupApp& app) {
+                const auto installed = FindInstalled(app.appId);
+                if (!reopen || !installed || app.exe.empty()) return;
+                const auto program = installed->location / app.exe;
+                ShellExecuteW(nullptr, L"open", program.c_str(), nullptr, installed->location.c_str(), SW_SHOWNORMAL);
+            });
+        // One per line: "app\terror" and the folders with the previous data.
+        std::string failed;
+        for (const auto& problem : result.failed) failed += WideToUtf8(problem.app + L"\t" + problem.error + L"\n");
+        std::string kept;
+        for (const auto& path : result.kept) kept += WideToUtf8(path.wstring() + L"\n");
+        PosterFor(window)(R"({"type":"restoreDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
+                          JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(failed) + R"(,"kept":)" + JsonQuote(kept) +
+                          R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}");
+        PostMessageW(window, WM_APP_BACKUP_DONE, 0, 0);
+    }).detach();
+    restoreZip_.clear();
 }
 
 void HubWindow::ShowHub() {

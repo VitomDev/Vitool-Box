@@ -181,17 +181,21 @@ async function onHostMessage(message) {
       renderSettings();
       break;
     case 'backupDone':
-    case 'restoreDone':
-      if (message.cancelled === '1') state.backupMessage = null;
-      else if (message.error) state.backupMessage = { error: true, text: errorText(message.error) };
-      else {
-        const names = message.apps.split(',').filter(Boolean).map((repo) => (appByRepo(repo) || { name: repo }).name).join(', ');
-        const backup = message.type === 'backupDone';
-        state.backupMessage = names ? { error: false, text: t(backup ? 'backupDone' : 'restoreDone', { apps: names }) }
-          : backup ? { error: false, text: t('backupListOnly') } : null;
-        if (!backup) offerBackupInstalls(message.installed || '');
-      }
+      state.backupMessage = message.cancelled === '1' ? null : backupReport(message);
       renderSettings();
+      runQueue();
+      break;
+    case 'restoreFound':
+      state.backupMessage = message.error ? { lines: [{ error: true, text: errorText(message.error) }] } : null;
+      renderSettings();
+      if (message.cancelled !== '1' && !message.error) chooseRestore(message);
+      runQueue();
+      break;
+    case 'restoreDone':
+      state.backupMessage = restoreReport(message);
+      renderSettings();
+      if (!message.error) offerBackupInstalls(message.installed || '');
+      runQueue();
       break;
     case 'size':
       state.sizes[message.appId] = Number(message.bytes);
@@ -651,7 +655,7 @@ function hubHasUpdate() {
 }
 
 function selfUpdate() {
-  if (!state.hubLatest || !state.hubLatest.asset || Object.keys(state.busy).length || state.queue.length) return;
+  if (!state.hubLatest || !state.hubLatest.asset || Object.keys(state.busy).length || state.queue.length || backupWorking()) return;
   delete state.errors.hub;
   state.busy.hub = { action: 'install', percent: 0 };
   const asset = state.hubLatest.asset;
@@ -707,7 +711,8 @@ function updateAll() {
 }
 
 function runQueue() {
-  if (Object.keys(state.busy).length || !$('dialog').hidden) return;
+  // Nor while settings are saved or restored: an installer closes and starts apps.
+  if (Object.keys(state.busy).length || !$('dialog').hidden || backupWorking()) return;
   const next = state.queue.shift();
   if (!next) return;
   const app = appById(next);
@@ -748,7 +753,8 @@ function installSelected() {
   enqueue(apps);
 }
 
-// extra: html (release notes shown under the text), cancelLabel and noCancel
+// extra: html (release notes shown under the text) or content (a node shown
+// there, with its own controls), cancelLabel and noCancel
 // (only the OK button; Escape still closes it).
 function confirmDialog(title, text, okLabel, onOk, danger, onCancel, extra = {}) {
   // Focus goes back where it was once the dialog closes.
@@ -758,12 +764,13 @@ function confirmDialog(title, text, okLabel, onOk, danger, onCancel, extra = {})
   $('dialog-text').hidden = !text;
   const notes = $('dialog-notes');
   notes.innerHTML = extra.html || '';
-  notes.hidden = !extra.html;
+  if (extra.content) notes.replaceChildren(extra.content);
+  notes.hidden = !extra.html && !extra.content;
   notes.querySelectorAll('a[href]').forEach((link) => link.addEventListener('click', (event) => {
     event.preventDefault();
     send({ type: 'openUrl', url: link.href });
   }));
-  $('dialog').querySelector('.dialog').classList.toggle('wide', Boolean(extra.html));
+  $('dialog').querySelector('.dialog').classList.toggle('wide', !notes.hidden);
   $('dialog-cancel').textContent = extra.cancelLabel || t('cancel');
   $('dialog-cancel').hidden = Boolean(extra.noCancel);
   $('dialog-ok').textContent = okLabel;
@@ -1230,8 +1237,8 @@ function settingRow(id, title, text, control) {
 }
 
 // "name\tappId\texe\tentry…" lines: the apps whose settings can be backed up.
-function backupSpec() {
-  return state.apps.filter((app) => app.settings.length)
+function backupSpec(apps = state.apps) {
+  return apps.filter((app) => app.settings.length)
     .map((app) => [app.repo, app.appId, app.exe || '', ...app.settings].join('\t')).join('\n');
 }
 
@@ -1257,9 +1264,9 @@ function renderSettings() {
   }, el('option', { value: 'modern' }, t('themeModern')), el('option', { value: 'simple' }, t('themeSimple')));
   theme.value = state.settings.theme === 'simple' ? 'simple' : 'modern';
 
-  const backupBusy = state.backupMessage && state.backupMessage.working;
+  const backupBusy = backupWorking();
   const message = state.backupMessage && !backupBusy
-    ? el('p', { class: state.backupMessage.error ? 'error' : 'note' }, state.backupMessage.text) : null;
+    ? state.backupMessage.lines.map((line) => el('p', { class: line.error ? 'error' : 'note' }, line.text)) : null;
 
   $('settings').replaceChildren(
     el('h1', { class: 'page-title' }, t('settings')),
@@ -1296,7 +1303,7 @@ function renderSettings() {
       el('div', {}, el('span', {}, t('backupText')), message),
       el('div', { class: 'setting-buttons' },
         el('button', { class: 'button', disabled: backupBusy, onclick: startBackup }, backupBusy ? t('working') : t('backupButton')),
-        el('button', { class: 'button', disabled: backupBusy, onclick: startRestore }, t('restoreButton')))),
+        el('button', { class: 'button', disabled: backupBusy, onclick: openBackup }, t('restoreButton')))),
     el('h2', { class: 'section-title' }, t('about')),
     el('div', { class: 'setting' },
       el('div', {}, el('strong', {}, `Vitool Box ${state.hubVersion || ''}`), el('span', {}, t('aboutText'))),
@@ -1310,6 +1317,45 @@ function openFeedback(appName) {
   send({ type: 'openUrl', url });
 }
 
+function backupWorking() {
+  return Boolean(state.backupMessage && state.backupMessage.working);
+}
+
+function repoName(repo) {
+  return (appByRepo(repo) || { name: repo }).name;
+}
+
+function repoNames(list) {
+  return (list || '').split(',').filter(Boolean).map(repoName).join(', ');
+}
+
+// What a backup did, line by line: what it saved and what it could not.
+function backupReport(message) {
+  const saved = repoNames(message.apps);
+  const failed = repoNames(message.failed);
+  const lines = [];
+  if (message.error) lines.push({ error: true, text: errorText(message.error) });
+  else lines.push({ error: false, text: saved ? t('backupDone', { apps: saved }) : t('backupListOnly') });
+  if (failed) lines.push({ error: true, text: t('backupNotSaved', { apps: failed }) });
+  return { lines };
+}
+
+// What a restore did: the apps restored, why the others were not, and where
+// the data from before is.
+function restoreReport(message) {
+  const lines = [];
+  if (message.error) lines.push({ error: true, text: errorText(message.error) });
+  const restored = repoNames(message.apps);
+  if (restored) lines.push({ error: false, text: t('restoreDone', { apps: restored }) });
+  for (const line of (message.failed || '').split('\n').filter(Boolean)) {
+    const [repo, error] = line.split('\t');
+    lines.push({ error: true, text: `${repoName(repo)}: ${errorText(error)}` });
+  }
+  const kept = (message.kept || '').trim();
+  if (kept) lines.push({ error: false, text: `${t('restoreKept')}\n${kept}` });
+  return lines.length ? { lines } : null;
+}
+
 function startBackup() {
   state.backupMessage = { working: true };
   renderSettings();
@@ -1317,8 +1363,8 @@ function startBackup() {
 }
 
 // A backup lists the apps that were installed when it was made: offer to
-// install the ones missing here (e.g. on a new PC). Their settings are already
-// in place, so they start just as they were.
+// install the ones missing here (e.g. on a new PC). The settings restored are
+// already in place, so they start just as they were.
 function offerBackupInstalls(ids) {
   const listed = ids.split(',').filter(Boolean);
   const missing = state.apps.filter((app) => listed.includes(app.appId) && !state.installed[app.appId] && app.asset);
@@ -1327,12 +1373,48 @@ function offerBackupInstalls(ids) {
     t('install'), () => enqueue(missing), false);
 }
 
-function startRestore() {
-  confirmDialog(t('restoreTitle'), t('restoreText'), t('restore'), () => {
+// First the file, so the question can be about what it has.
+function openBackup() {
+  state.backupMessage = { working: true };
+  renderSettings();
+  send({ type: 'restore', spec: backupSpec() });
+}
+
+// Asks which of the apps in the backup to restore. The ones that bring a folder
+// can hold what the user made with them (passwords, a history), which would go
+// back in time: they start unticked and say so.
+function chooseRestore(message) {
+  const list = (text) => (text || '').split(',').filter(Boolean);
+  const data = list(message.data);
+  const apps = list(message.apps).map(appByRepo).filter(Boolean);
+  if (!apps.length) {
+    if (list(message.installed).length) offerBackupInstalls(message.installed);
+    else {
+      state.backupMessage = { lines: [{ error: true, text: errorText('nothingRestored') }] };
+      renderSettings();
+    }
+    return;
+  }
+  const time = Number(message.date);
+  const date = time ? new Date(time).toLocaleString(currentLanguage, { dateStyle: 'medium', timeStyle: 'short' }) : '?';
+  const chosen = new Set(apps.filter((app) => !data.includes(app.repo)));
+  const rows = apps.map((app) => {
+    const box = el('input', { type: 'checkbox', 'data-restore': app.repo });
+    box.checked = chosen.has(app);
+    box.addEventListener('change', () => { if (box.checked) chosen.add(app); else chosen.delete(app); });
+    return el('label', { class: 'restore-app' }, box,
+      el('span', {}, el('strong', {}, app.name),
+        el('span', { class: data.includes(app.repo) ? 'restore-data' : '' }, data.includes(app.repo) ? t('restoreData', { date }) : t('restoreOnlySettings'))));
+  });
+  confirmDialog(t('restoreTitle'), t('restoreText', { date }), t('restore'), () => {
+    if (!chosen.size) {
+      offerBackupInstalls(message.installed || '');
+      return;
+    }
     state.backupMessage = { working: true };
     renderSettings();
-    send({ type: 'restore', spec: backupSpec() });
-  }, false);
+    send({ type: 'restoreApps', spec: backupSpec(apps.filter((app) => chosen.has(app))) });
+  }, false, null, { content: el('div', { class: 'restore-list' }, rows) });
 }
 
 function render() {
@@ -1438,7 +1520,7 @@ document.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('clic
 document.addEventListener('keydown', (event) => {
   // Tab stays inside an open dialog.
   if (event.key === 'Tab' && !$('dialog').hidden) {
-    const focusable = [...$('dialog').querySelectorAll('button, a[href]')].filter((node) => !node.hidden);
+    const focusable = [...$('dialog').querySelectorAll('button, a[href], input')].filter((node) => !node.hidden);
     const at = focusable.indexOf(document.activeElement);
     const next = at < 0 ? 0 : (at + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
     event.preventDefault();

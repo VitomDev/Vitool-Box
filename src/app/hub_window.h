@@ -49,7 +49,11 @@ private:
     void StartSelfUpdateOperation(std::wstring url, std::string sha256, std::wstring fileName);
     void InstallSelfUpdate(const std::filesystem::path& setup);
     void FinishSelfUpdate(bool installed, const std::wstring& error);
-    void StartBackup(const std::string& spec, const std::string& installedIds, bool restore);
+    void StartBackup(const std::string& spec, const std::string& installedIds);
+    // A restore has two steps: pick the file and tell the UI what it has, then
+    // put back the apps the user chose.
+    void OpenBackup(const std::string& spec);
+    void StartRestore(const std::string& spec);
 
     void SetTrayVisible(bool visible);
     void UpdateTrayIcon();
@@ -71,6 +75,9 @@ private:
     int updateCount_ = 0;
     std::string updateError_;   // why the last self-update failed, for the UI
     int runningOperations_ = 0;
+    bool backupRunning_ = false;    // from picking the file until it is done
+    bool selfUpdating_ = false;
+    std::filesystem::path restoreZip_;   // picked by the user, waiting for their choice of apps
     UINT taskbarCreated_ = 0;
     HICON icon_ = nullptr;
     HICON badgeIcon_ = nullptr;

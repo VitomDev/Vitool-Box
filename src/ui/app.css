@@ -526,7 +526,7 @@ main::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(-
 .setting > div { cursor: default; }
 .setting span { color: var(--text-muted); font-size: 13px; }
 .setting-buttons { display: flex; flex-direction: row !important; gap: 8px; flex: none; }
-.setting .note, .setting .error { margin: 6px 0 0; max-width: none; }
+.setting .note, .setting .error { margin: 6px 0 0; max-width: none; white-space: pre-line; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
 .setting-list { margin: 4px 0 0; padding-left: 18px; color: var(--text-muted); font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 .setting-list li::marker { color: var(--accent); }
 
@@ -604,6 +604,14 @@ main::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(-
 .dialog-notes { max-height: min(50vh, 420px); overflow: auto; margin: 0 0 20px; padding-right: 6px; font-size: 13px; }
 .dialog-notes > :first-child { margin-top: 0; }
 .dialog-notes p { margin: 0 0 10px; }
+/* Leaves room for the text above it in a small window. */
+.dialog-notes:has(.restore-list) { max-height: min(36vh, 420px); }
+.restore-list { display: flex; flex-direction: column; gap: 10px; }
+.restore-app { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.restore-app input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
+.restore-app > span { display: flex; flex-direction: column; color: var(--text-muted); }
+.restore-app strong { color: var(--text); }
+.restore-app .restore-data { color: var(--danger); }
 .lightbox { cursor: zoom-out; }
 .lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 14px; box-shadow: 0 30px 80px rgba(0, 0, 0, .5); }
 
