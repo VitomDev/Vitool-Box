@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -43,11 +44,20 @@ std::wstring LaunchErrorKey(unsigned long error, SmartAppControl state);
 std::wstring InstallApp(std::wstring_view appId, const std::wstring& url, const std::string& sha256, std::wstring_view fileName,
                         const DownloadProgress& progress);
 std::wstring UninstallApp(std::wstring_view appId);
+// An installer whose SHA-256 has been checked. While a copy of this exists
+// nobody can change, replace or delete the file, so what runs is what was
+// checked. The last copy to go deletes it.
+struct VerifiedSetup {
+    std::filesystem::path file;
+    std::shared_ptr<void> lock;
+};
+// Locks a downloaded file and checks it; "checksum" if it is not the one expected.
+std::wstring LockAndVerify(const std::filesystem::path& file, const std::string& sha256, VerifiedSetup& setup);
 // Vitool Box's own update: download its installer, then run it silently and
 // wait. The running executable has to be moved out of the way first.
 std::wstring DownloadSelfUpdate(const std::wstring& url, const std::string& sha256, std::wstring_view fileName,
-                                const DownloadProgress& progress, std::filesystem::path& setup);
-std::wstring RunSelfUpdate(const std::filesystem::path& setup);
+                                const DownloadProgress& progress, VerifiedSetup& setup);
+std::wstring RunSelfUpdate(const VerifiedSetup& setup);
 // Removes installers left over from earlier runs (a self-update cannot
 // delete its own).
 void CleanDownloads();

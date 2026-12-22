@@ -1,6 +1,7 @@
 #include "core/packages.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 
 #include "core/paths.h"
@@ -46,19 +47,37 @@ std::filesystem::path DownloadsDir() {
     return DataDir() / L"downloads";
 }
 
+// A new folder with a name nobody can guess, for one download.
+std::filesystem::path NewDownloadDir() {
+    std::error_code ignored;
+    std::filesystem::create_directories(DownloadsDir(), ignored);
+    unsigned char random[16];
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return {};
+    std::wstring name;
+    for (const unsigned char byte : random) {
+        name += L"0123456789abcdef"[byte >> 4];
+        name += L"0123456789abcdef"[byte & 0xF];
+    }
+    const auto folder = DownloadsDir() / name;
+    return CreateDirectoryW(folder.c_str(), nullptr) ? folder : std::filesystem::path();
+}
+
 // Validates the release data, downloads the installer and checks its SHA-256.
 std::wstring DownloadInstaller(const std::wstring& url, const std::string& sha256, std::wstring_view fileName,
-                               const DownloadProgress& progress, std::filesystem::path& setup) {
+                               const DownloadProgress& progress, VerifiedSetup& setup) {
     if (!IsAllowedDownloadUrl(url) || !IsValidSha256(sha256) || !IsSafeFileName(fileName) ||
         ToLower(std::filesystem::path(fileName).extension().wstring()) != L".exe") {
         return L"badRelease";
     }
-    std::error_code ignored;
-    std::filesystem::create_directories(DownloadsDir(), ignored);
-    setup = DownloadsDir() / fileName;
-    auto error = DownloadFile(url, setup, progress);
-    if (error.empty() && Sha256File(setup) != sha256) error = L"checksum";
-    if (!error.empty()) std::filesystem::remove(setup, ignored);
+    const auto folder = NewDownloadDir();
+    if (folder.empty()) return L"saveFailed";
+    const auto file = folder / fileName;
+    auto error = DownloadFile(url, file, progress);
+    if (error.empty()) error = LockAndVerify(file, sha256, setup);
+    if (!error.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove_all(folder, ignored);
+    }
     return error;
 }
 
@@ -162,18 +181,31 @@ std::wstring LaunchErrorKey(unsigned long error, SmartAppControl state) {
     return L"installerStart|" + std::to_wstring(error);
 }
 
+std::wstring LockAndVerify(const std::filesystem::path& file, const std::string& sha256, VerifiedSetup& setup) {
+    // Others may only read it (Windows does, to run it): no writing, renaming
+    // or deleting, nor moving the folder it is in. Locked before it is read.
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return L"saveFailed";
+    std::shared_ptr<void> lock(handle, [file](void* open) {
+        CloseHandle(open);
+        std::error_code ignored;
+        std::filesystem::remove(file, ignored);
+        std::filesystem::remove(file.parent_path(), ignored);   // its own folder, now empty
+    });
+    if (Sha256File(file) != sha256) return L"checksum";
+    setup = {file, std::move(lock)};
+    return {};
+}
+
 std::wstring InstallApp(std::wstring_view appId, const std::wstring& url, const std::string& sha256, std::wstring_view fileName,
                         const DownloadProgress& progress) {
     if (!IsValidAppId(appId)) return L"badRelease";
-    std::filesystem::path setup;
+    VerifiedSetup setup;
     auto error = DownloadInstaller(url, sha256, fileName, progress, setup);
 
     DWORD exitCode = 0;
-    std::error_code ignored;
-    if (error.empty()) {
-        error = RunAndWait(setup, kSilentArgs, exitCode);
-        std::filesystem::remove(setup, ignored);
-    }
+    if (error.empty()) error = RunAndWait(setup.file, kSilentArgs, exitCode);
+    setup = {};
     if (!error.empty()) return error;
     if (exitCode != 0) return L"installerCode|" + std::to_wstring(exitCode);
     if (!FindInstalled(appId)) return L"notFoundAfter";
@@ -199,14 +231,14 @@ std::wstring UninstallApp(std::wstring_view appId) {
 }
 
 std::wstring DownloadSelfUpdate(const std::wstring& url, const std::string& sha256, std::wstring_view fileName,
-                                const DownloadProgress& progress, std::filesystem::path& setup) {
+                                const DownloadProgress& progress, VerifiedSetup& setup) {
     return DownloadInstaller(url, sha256, fileName, progress, setup);
 }
 
-std::wstring RunSelfUpdate(const std::filesystem::path& setup) {
+std::wstring RunSelfUpdate(const VerifiedSetup& setup) {
     const std::wstring arguments = std::wstring(kSilentArgs) + L" /NOCLOSEAPPLICATIONS";
     DWORD exitCode = 0;
-    if (auto error = RunAndWait(setup, arguments.c_str(), exitCode); !error.empty()) return error;
+    if (auto error = RunAndWait(setup.file, arguments.c_str(), exitCode); !error.empty()) return error;
     if (exitCode != 0) return L"installerCode|" + std::to_wstring(exitCode);
     return {};
 }

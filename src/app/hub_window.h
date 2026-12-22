@@ -18,6 +18,7 @@
 #include "app/tray_group.h"
 #include "app/update_window.h"
 #include "core/json.h"
+#include "core/packages.h"
 
 namespace vitool {
 
@@ -47,7 +48,7 @@ private:
     // Runs an install or uninstall on a worker thread.
     void StartOperation(const JsonObject& message, bool install);
     void StartSelfUpdateOperation(std::wstring url, std::string sha256, std::wstring fileName);
-    void InstallSelfUpdate(const std::filesystem::path& setup);
+    void InstallSelfUpdate(const VerifiedSetup& setup);
     void FinishSelfUpdate(bool installed, const std::wstring& error);
     void StartBackup(const std::string& spec, const std::string& installedIds);
     // A restore has two steps: pick the file and tell the UI what it has, then

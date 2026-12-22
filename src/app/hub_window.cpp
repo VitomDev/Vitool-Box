@@ -311,7 +311,7 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             updateWindow_.SetProgress(static_cast<int>(wParam) * 0.75, strings_["updDownload"]);
             return 0;
         case WM_APP_UPDATE_DOWNLOADED: {
-            std::unique_ptr<std::filesystem::path> setup(reinterpret_cast<std::filesystem::path*>(lParam));
+            std::unique_ptr<VerifiedSetup> setup(reinterpret_cast<VerifiedSetup*>(lParam));
             InstallSelfUpdate(*setup);
             return 0;
         }
@@ -603,7 +603,7 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
     }
     HWND window = window_;
     std::thread([=] {
-        std::filesystem::path setup;
+        VerifiedSetup setup;
         int lastPercent = -1;
         const auto error = DownloadSelfUpdate(url, sha256, fileName, [&](uint64_t received, uint64_t total) {
             const int percent = total ? static_cast<int>(received * 100 / total) : 0;
@@ -614,7 +614,7 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
             return true;
         }, setup);
         if (error.empty()) {
-            PostMessageW(window, WM_APP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(new std::filesystem::path(setup)));
+            PostMessageW(window, WM_APP_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(new VerifiedSetup(setup)));
         } else {
             PosterFor(window)(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
             PostMessageW(window, WM_APP_UPDATE_INSTALLED, 0, 0);
@@ -622,7 +622,7 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
     }).detach();
 }
 
-void HubWindow::InstallSelfUpdate(const std::filesystem::path& setup) {
+void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     updateWindow_.Creep(75, 96, strings_["updInstall"]);
     // Let go of everything the installer replaces or waits for: the UI files,
     // the single-instance mutex and, by renaming it, the running executable.

@@ -145,6 +145,34 @@ TEST(Sha256OfAFile) {
     CHECK(Sha256File(file).empty());
 }
 
+TEST(CheckedInstallersCannotBeSwapped) {
+    const auto folder = fs::temp_directory_path() / (L"vitoolbox-test-setup-" + std::to_wstring(GetCurrentProcessId()));
+    const auto file = folder / L"Setup.exe";
+    const char* sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    fs::create_directories(folder);
+    std::ofstream(file, std::ios::binary) << "abc";
+    {
+        VerifiedSetup setup;
+        CHECK(LockAndVerify(file, sha, setup).empty() && setup.file == file);
+        const auto other = folder / L"other.exe";
+        std::ofstream(other, std::ios::binary) << "evil";
+        CHECK(!std::ofstream(file, std::ios::binary | std::ios::app));
+        CHECK(!DeleteFileW(file.c_str()));
+        CHECK(!MoveFileExW(other.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING));
+        CHECK(!MoveFileExW(folder.c_str(), (folder.wstring() + L"-moved").c_str(), 0));
+        CHECK(Sha256File(file) == sha);
+        fs::remove(other);
+    }
+    // Done with it: the file and its folder are gone.
+    CHECK(!fs::exists(folder));
+
+    fs::create_directories(folder);
+    std::ofstream(file, std::ios::binary) << "abd";
+    VerifiedSetup setup;
+    CHECK(LockAndVerify(file, sha, setup) == L"checksum" && !setup.lock);
+    fs::remove_all(folder);
+}
+
 TEST(InstallRejectsBadReleaseData) {
     const auto id = L"{00000000-0000-0000-0000-000000000000}";
     const std::string sha(64, 'a');
