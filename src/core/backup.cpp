@@ -277,6 +277,7 @@ bool IsFileName(const std::wstring& name) {
 struct Item {
     fs::path path;
     bool folder;
+    bool link;   // neither a folder nor a file: it leads somewhere else
 };
 
 // What is directly inside a folder.
@@ -285,7 +286,8 @@ bool ListFolder(const fs::path& folder, std::vector<Item>& items) {
     for (fs::directory_iterator it(Long(folder), error), end; !error && it != end; it.increment(error)) {
         const auto type = it->symlink_status(error).type();
         if (error) return false;
-        items.push_back({it->path(), type == fs::file_type::directory});
+        const bool isFolder = type == fs::file_type::directory;
+        items.push_back({it->path(), isFolder, !isFolder && type != fs::file_type::regular});
     }
     return !error;
 }
@@ -298,6 +300,7 @@ bool AddContents(const fs::path& folder, const std::wstring& name, Contents& con
     std::vector<Item> items;
     if (!ListFolder(folder, items)) return false;
     for (const auto& item : items) {
+        if (item.link) return false;
         const auto inside = name + L"\\" + item.path.filename().wstring();
         if (item.folder) {
             if (!AddContents(item.path, inside, contents)) return false;
@@ -377,7 +380,27 @@ bool UseOriginalNames(const fs::path& folder, const std::map<std::wstring, std::
     return all;
 }
 
-// What the archive should have of each app. Nothing if the list is not whole.
+// Whether nothing in a folder leads out of it.
+bool HasNoLinks(const fs::path& folder) {
+    std::vector<Item> items;
+    return ListFolder(folder, items) &&
+           std::all_of(items.begin(), items.end(), [](const Item& item) { return !item.link && (!item.folder || HasNoLinks(item.path)); });
+}
+
+// "App\\folder\\file", with nothing that could lead anywhere else once it is
+// added to the folder of the archive.
+bool IsPathInArchive(std::wstring_view path) {
+    for (bool first = true;; first = false) {
+        const auto end = path.find(L'\\');
+        const std::wstring name(path.substr(0, end));
+        if (!IsFileName(name) || (first && !IsSafeFileName(name))) return false;
+        if (end == std::wstring_view::npos) return true;
+        path.remove_prefix(end + 1);
+    }
+}
+
+// What the archive should have of each app. Nothing if the list is not whole,
+// or has anything Vitool Box doesn't write.
 std::optional<std::map<std::wstring, Contents>> ReadContents(const fs::path& file) {
     std::ifstream list(file, std::ios::binary);
     std::string line;
@@ -389,6 +412,8 @@ std::optional<std::map<std::wstring, Contents>> ReadContents(const fs::path& fil
         const auto tab = line.find('\t');
         if (tab == std::string::npos) return std::nullopt;
         const auto path = Utf8ToWide(std::string_view(line).substr(tab + 1));
+        const auto what = std::string_view(line).substr(0, tab);
+        if (!IsPathInArchive(path) || (what != "folder" && !IsValidSha256(what))) return std::nullopt;
         apps[path.substr(0, path.find(L'\\'))][path] = line.substr(0, tab);
     }
     return read == count ? std::optional(std::move(apps)) : std::nullopt;
@@ -404,8 +429,11 @@ bool OpenArchive(const Staging& staging, const wchar_t* zip, const wchar_t* fold
     archive.folder = staging.Path() / folder;
     if (!fs::create_directory(archive.folder, error)) return false;
     const bool whole = RunTool(L"tar.exe", std::wstring(L"-x -f ") + zip + L" -C " + folder, staging.Path());
+    std::vector<Item> items;
+    if (!ListFolder(archive.folder, items) || std::any_of(items.begin(), items.end(), [](const Item& item) { return item.link; })) return false;
     if (!fs::is_regular_file(archive.folder / kMarker, error)) return false;
     const auto contents = ReadContents(archive.folder / kContents);
+    if (!contents && FindPath(archive.folder / kContents) != RegistryStore::Presence::Missing) return false;
     // Without the list there is no way to know which app has what is missing.
     if (!contents && (!whole || exact)) return false;
 
@@ -421,12 +449,10 @@ bool OpenArchive(const Staging& staging, const wchar_t* zip, const wchar_t* fold
             if (IsFileName(name)) names[kRenamed + Utf8ToWide(std::string_view(line).substr(0, tab))] = name;
         }
     }
-    std::vector<Item> items;
-    if (!ListFolder(archive.folder, items)) return false;
     for (const auto& item : items) {
         const auto app = item.path.filename().wstring();
         if (!item.folder) continue;
-        if ((renamed && !UseOriginalNames(item.path, names)) || (contents && !contents->contains(app) && (!whole || exact))) archive.damaged.insert(ToLower(app));
+        if (!HasNoLinks(item.path) || (renamed && !UseOriginalNames(item.path, names)) || (contents && !contents->contains(app) && (!whole || exact))) archive.damaged.insert(ToLower(app));
     }
     if (!contents) return true;
     for (const auto& [app, expected] : *contents) {

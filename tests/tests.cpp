@@ -608,6 +608,44 @@ TEST(WhatIsWrongWithAnAppStaysWithIt) {
     check();
 }
 
+TEST(TheListOfAnArchiveOnlyNamesWhatIsInIt) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    const auto archive = box.root / L"x";
+    CHECK(Unzip(box.zip, archive));
+    const auto list = ReadFile(archive / L"file-list.txt");
+    const auto count = std::strtoull(list.c_str(), nullptr, 10);
+    const auto outside = box.root / L"outside";
+    WriteFile(outside / L"a.txt", "x");
+    const auto text = [](const fs::path& path) { return WideToUtf8(path.wstring()); };
+    auto slashes = text(outside);
+    std::replace(slashes.begin(), slashes.end(), '\\', '/');
+    const std::string file = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";   // of "x"
+    const auto refused = [&](const std::string& what, const std::string& path) {
+        WriteFile(archive / L"file-list.txt", std::to_string(count + 1) + list.substr(list.find('\n')) + what + "\t" + path + "\n");
+        fs::remove(box.zip);
+        CHECK(Zip(box.zip, archive));
+        CHECK(InspectBackup(box.zip, box.apps, box.places).error == L"notABackup");
+        CHECK(box.Restore().error == L"notABackup" && box.VaultIs("old") && box.Folders() == 2);
+    };
+    // Nothing is behind that server: the name can't exist, and is not looked up.
+    for (const std::string& path : {
+             text(outside), slashes, std::string("C:"), std::string("C:\\"), std::string("C:x"), std::string("C:/"), std::string("\\"), std::string("/"),
+             std::string("//vitool-box-test.invalid/share"), std::string("\\\\vitool-box-test.invalid\\share"), std::string("/\\vitool-box-test.invalid/share"),
+             std::string("\\\\?\\C:\\"), std::string("\\\\.\\pipe"), std::string(".."), std::string("../outside"), std::string("..\\outside"),
+             std::string("App\\..\\..\\outside"), std::string("App/../../outside"), std::string("App\\../..\\outside"), std::string("App\\.. \\x"),
+             std::string("."), std::string(""), std::string("App\\"), std::string("App\\\\x"), std::string("App."), std::string("App\\a:b")}) {
+        refused("folder", path);
+        refused(file, path);
+    }
+    refused("..", "App\\x");
+    refused("", "App\\x");
+    // As it was, it is good.
+    WriteFile(archive / L"file-list.txt", list);
+    fs::remove(box.zip);
+    CHECK(Zip(box.zip, archive) && box.Restore().restored.size() == 3);
+}
+
 TEST(ABackupIsCheckedBeforeItIsGood) {
     BackupSandbox box;
     CHECK(box.Backup().error.empty());
