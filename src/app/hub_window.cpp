@@ -135,6 +135,27 @@ std::filesystem::path MovedExecutable() {
     return path += L".old";
 }
 
+// The copy of the executable that takes its place while it is moved.
+std::filesystem::path CopiedExecutable() {
+    auto path = OwnExecutable();
+    return path += L".new";
+}
+
+// Renames the running executable so the installer can write its own, and
+// leaves a copy in its place: if the update is cut off (a power cut, say),
+// there is still a Vitool Box to start. Returns an error key, with nothing
+// changed, if it can't.
+std::wstring MakeWayForUpdate() {
+    const auto own = OwnExecutable(), moved = MovedExecutable(), copy = CopiedExecutable();
+    if (!CopyFileW(own.c_str(), copy.c_str(), FALSE)) return L"saveFailed";
+    if (MoveFileExW(own.c_str(), moved.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(copy.c_str(), own.c_str(), MOVEFILE_WRITE_THROUGH)) return {};
+        MoveFileExW(moved.c_str(), own.c_str(), 0);
+    }
+    DeleteFileW(copy.c_str());
+    return L"saveFailed";
+}
+
 // Another Vitool Box process has its main window up.
 bool NewHubIsRunning() {
     struct Search { DWORD self; bool found; } search{GetCurrentProcessId(), false};
@@ -167,6 +188,7 @@ bool HubWindow::Create(HINSTANCE instance, bool hidden, HANDLE instanceMutex, st
     // Left behind by the last self-update.
     std::error_code ignored;
     std::filesystem::remove(MovedExecutable(), ignored);
+    std::filesystem::remove(CopiedExecutable(), ignored);
     instance_ = instance;
     startedHidden_ = hidden;
     ApplyFirstRunDefaults();
@@ -596,6 +618,13 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
         Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":"notHubRelease"})");
         return;
     }
+    if (selfUpdating_) return;
+    if (backupRunning_) {
+        // Updating ends this process, and it would leave the settings halfway.
+        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":"busy"})");
+        return;
+    }
+    selfUpdating_ = true;
     // The floating card takes over from the main window until the new version is up.
     if (updateWindow_.Create(instance_, darkMode_, strings_["updTitle"], strings_["updSubtitle"])) {
         updateWindow_.SetProgress(0, strings_["updDownload"]);
@@ -624,8 +653,13 @@ void HubWindow::StartSelfUpdateOperation(std::wstring url, std::string sha256, s
 
 void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     updateWindow_.Creep(75, 96, strings_["updInstall"]);
-    // Let go of everything the installer replaces or waits for: the UI files,
-    // the single-instance mutex and, by renaming it, the running executable.
+    // Let go of everything the installer replaces or waits for: the running
+    // executable, the UI files and the single-instance mutex.
+    if (const auto error = MakeWayForUpdate(); !error.empty()) {
+        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
+        FinishSelfUpdate(false, error);
+        return;
+    }
     if (controller_) controller_->Close();
     controller_.Reset();
     webView_.Reset();
@@ -636,7 +670,6 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
     }
     trayGroup_.Stop();
     SetTrayVisible(false);
-    MoveFileExW(OwnExecutable().c_str(), MovedExecutable().c_str(), MOVEFILE_REPLACE_EXISTING);
     HWND window = window_;
     std::thread([=] {
         const auto error = RunSelfUpdate(setup);
@@ -647,7 +680,8 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
 
 void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
     if (webView_) {
-        // The download failed: nothing was touched, carry on.
+        // It didn't get to the installer: nothing was touched, carry on.
+        selfUpdating_ = false;
         updateWindow_.Close();
         ShowHub();
         return;

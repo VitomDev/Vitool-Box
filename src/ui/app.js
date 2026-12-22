@@ -1295,10 +1295,11 @@ function renderBanner() {
         el('div', { class: `progress${percent < 0 || percent >= 100 ? ' indeterminate' : ''}` }, el('div', { style: `width:${Math.max(percent, 0)}%` })));
     } else if (state.hubLatest.asset) {
       const appsBusy = Object.keys(state.busy).length > 0 || state.queue.length > 0;
+      const waitFor = appsBusy ? t('waitInstalls') : backupWorking() ? t('err.busy') : null;
       action = el('button', {
         class: 'button primary',
-        disabled: appsBusy,
-        title: appsBusy ? t('waitInstalls') : null,
+        disabled: Boolean(waitFor),
+        title: waitFor,
         onclick: selfUpdate,
       }, t('updateRestart'));
     } else {
@@ -1329,6 +1330,8 @@ function backupSpec(apps = state.apps) {
 }
 
 function renderSettings() {
+  // Its update button waits for the backup or restore shown here.
+  renderBanner();
   const language = el('select', {
     class: 'select', id: 'language',
     onchange: (event) => {
