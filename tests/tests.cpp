@@ -8,6 +8,7 @@
 #include "core/json.h"
 #include "core/packages.h"
 #include "core/paths.h"
+#include "core/processes.h"
 #include "core/task_queue.h"
 #include "core/text.h"
 #include "core/ui_folder.h"
@@ -338,6 +339,21 @@ private:
     HANDLE handle_;
 };
 
+// An app folder with the given UI folders, each with a file that says which.
+struct AppFolder {
+    fs::path path = fs::temp_directory_path() / (L"vitoolbox-swap-test-" + std::to_wstring(GetCurrentProcessId()));
+    AppFolder(std::initializer_list<const char*> folders) {
+        fs::remove_all(path);
+        fs::create_directories(path);
+        for (const auto* folder : folders) WriteFile(path / folder / "app.js", folder);
+    }
+    ~AppFolder() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    std::string Ui() { return ReadFile(path / L"ui" / L"app.js"); }
+};
+
 // Backups and restores on folders of their own, with nothing of the user's PC:
 // "Vault" has a folder and a key, "Notes" a folder and "Meter" only a key.
 struct BackupSandbox {
@@ -495,6 +511,78 @@ TEST(RestoreRollsBackWhenALaterStepFails) {
     CHECK(ReadFile(box.vault / L"vault.dat") == "new" && box.Folders() == 3);
 }
 
+std::wstring OwnPath() {
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return path;
+}
+
+// A small app of another process. How it takes being asked to close:
+int FakeApp(const std::wstring& manner) {
+    static std::wstring how;
+    how = manner;
+    WNDCLASSW windowClass{};
+    windowClass.lpszClassName = L"VitoolBoxTests.FakeApp";
+    windowClass.hInstance = GetModuleHandleW(nullptr);
+    windowClass.lpfnWndProc = [](HWND window, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        if (message == WM_CLOSE) {
+            if (how == L"polite") DestroyWindow(window);
+            if (how == L"asks") ShowWindow(window, SW_SHOWNOACTIVATE);   // "Save before closing?"
+            if (how == L"slow") SetTimer(window, 1, 700, nullptr);
+            if (how == L"busy") Sleep(1500), DestroyWindow(window);      // it is saving
+            if (how == L"hung" || how == L"hungVisible") Sleep(60000);
+            return 0;                                                    // "tray" stays, hidden
+        }
+        if (message == WM_TIMER) DestroyWindow(window);
+        if (message == WM_DESTROY) PostQuitMessage(0);
+        return DefWindowProcW(window, message, wParam, lParam);
+    };
+    RegisterClassW(&windowClass);
+    // Out of the screen: the tests don't show anything.
+    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, windowClass.lpszClassName, L"Fake app", WS_POPUP, -30000, -30000, 100, 100, nullptr,
+                                  nullptr, windowClass.hInstance, nullptr);
+    if (how == L"hungVisible") ShowWindow(window, SW_SHOWNOACTIVATE);
+    SetTimer(window, 2, 60000, nullptr);   // never left behind
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"VitoolBoxTests.FakeAppReady");
+    SetEvent(ready);
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) DispatchMessageW(&message);
+    if (how == L"windowless") Sleep(60000);
+    return 0;
+}
+
+TEST(OnlyAHungAppIsEnded) {
+    AppFolder app{};
+    const auto exe = app.path / L"Fake.exe";
+    CHECK(CopyFileW(OwnPath().c_str(), exe.c_str(), FALSE));
+    const CloseTimeouts timeouts{1000, 1000};
+    const struct { const wchar_t* manner; CloseResult result; bool alive; } cases[] = {
+        {L"polite", CloseResult::Closed, false},       {L"slow", CloseResult::Closed, false},
+        {L"asks", CloseResult::StillOpen, true},       {L"tray", CloseResult::StillOpen, true},
+        {L"busy", CloseResult::Closed, false},         {L"hungVisible", CloseResult::StillOpen, true},
+        {L"hung", CloseResult::Closed, false},
+    };
+    for (const auto& test : cases) {
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"VitoolBoxTests.FakeAppReady");
+        std::wstring command = L"\"" + exe.wstring() + L"\" --fake-app " + test.manner;
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        CHECK(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process));
+        const bool started = WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0;
+        CloseHandle(ready);
+        const auto result = CloseProgramsIn(app.path, timeouts);
+        const bool alive = WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT;
+        TerminateProcess(process.hProcess, 0);   // our own fake app
+        WaitForSingleObject(process.hProcess, 5000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        std::cout << "  " << WideToUtf8(test.manner) << (alive ? ": left open\n" : ": closed\n");
+        CHECK(started && result == test.result && (alive || !test.alive));
+        CHECK(test.alive || !alive);
+    }
+    CHECK(CloseProgramsIn(app.path, timeouts) == CloseResult::Closed);
+}
+
 TEST(RestoreThatCannotCopyChangesNothing) {
     BackupSandbox box;
     CHECK(box.Backup().error.empty());
@@ -587,21 +675,6 @@ TEST(AnOldBackupStaysWhenTheNewOneCannotReplaceIt) {
     CHECK(std::distance(fs::directory_iterator(box.root), {}) == 4);
 }
 
-// An app folder with the given UI folders, each with a file that says which.
-struct AppFolder {
-    fs::path path = fs::temp_directory_path() / (L"vitoolbox-swap-test-" + std::to_wstring(GetCurrentProcessId()));
-    AppFolder(std::initializer_list<const char*> folders) {
-        fs::remove_all(path);
-        fs::create_directories(path);
-        for (const auto* folder : folders) WriteFile(path / folder / "app.js", folder);
-    }
-    ~AppFolder() {
-        std::error_code ignored;
-        fs::remove_all(path, ignored);
-    }
-    std::string Ui() { return ReadFile(path / L"ui" / L"app.js"); }
-};
-
 TEST(TheExecutableIsNeverMissing) {
     AppFolder app{};
     const auto exe = app.path / L"App.exe", moved = app.path / L"App.exe.old";
@@ -661,7 +734,9 @@ TEST(TextHelpers) {
 
 }  // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    // The tests run this same program as the other processes they need.
+    if (argc == 3 && wcscmp(argv[1], L"--fake-app") == 0) return FakeApp(argv[2]);
     int failed = 0;
     for (const auto& test : Tests()) {
         try {

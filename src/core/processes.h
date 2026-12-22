@@ -9,8 +9,21 @@ namespace vitool {
 // Whether any process runs an executable from inside the folder.
 bool IsRunningFrom(const std::filesystem::path& folder);
 
-// Asks those processes to close (WM_CLOSE to their windows) and ends the ones
-// still running after a few seconds. Returns false if some could not be ended.
-bool CloseProgramsIn(const std::filesystem::path& folder);
+enum class CloseResult {
+    Closed,
+    StillOpen,   // alive and well: it may be asking about unsaved data
+    Failed,      // hung, and it could not be ended
+};
+
+struct CloseTimeouts {
+    unsigned long close = 5000;   // to close by itself
+    unsigned long hung = 10000;   // without an answer
+};
+
+// Asks those processes to close (WM_CLOSE to their windows) and waits. One
+// that is still there is only ended if it is hung: no window of it answers and
+// none is visible. Anything else is left alone, because it can have data that
+// is not saved. Only for what the user has just asked for.
+CloseResult CloseProgramsIn(const std::filesystem::path& folder, const CloseTimeouts& timeouts = {});
 
 }  // namespace vitool

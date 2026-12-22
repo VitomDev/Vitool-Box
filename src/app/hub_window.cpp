@@ -135,6 +135,16 @@ std::filesystem::path MovedExecutable() {
     return path += L".old";
 }
 
+// Closes an app the user agreed to close. Returns an error key if it is still
+// there: it may be asking about something that is not saved.
+std::wstring CloseApp(const InstalledApp& app) {
+    switch (CloseProgramsIn(app.location)) {
+        case CloseResult::Closed: return {};
+        case CloseResult::StillOpen: return L"appOpen";
+        default: return L"closeFailed";
+    }
+}
+
 // Another Vitool Box process has its main window up.
 bool NewHubIsRunning() {
     struct Search { DWORD self; bool found; } search{GetCurrentProcessId(), false};
@@ -625,7 +635,7 @@ void HubWindow::StartOperation(const JsonObject& message, bool install) {
                 finish(R"({"type":"running","appId":)" + JsonQuote(appId) + R"(,"action":)" + JsonQuote(action) + "}");
                 return;
             }
-            if (!CloseProgramsIn(installed->location)) error = L"closeFailed";
+            error = CloseApp(*installed);
             reopen = install;
         }
 
@@ -812,7 +822,7 @@ void HubWindow::StartRestore(const std::string& spec) {
             [&](const BackupApp& app) {
                 const auto installed = FindInstalled(app.appId);
                 reopen = installed && IsRunningFrom(installed->location);
-                return !reopen || CloseProgramsIn(installed->location);
+                return !reopen || CloseProgramsIn(installed->location) == CloseResult::Closed;
             },
             [&](const BackupApp& app) {
                 const auto installed = FindInstalled(app.appId);
