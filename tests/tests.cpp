@@ -1196,7 +1196,7 @@ TEST(OnlyAHungAppIsEnded) {
         {L"asks", CloseResult::StillOpen, true},       {L"tray", CloseResult::StillOpen, true},
         {L"busy", CloseResult::Closed, false},         {L"hungVisible", CloseResult::StillOpen, true},
         {L"hung", CloseResult::Closed, false},         {L"windowless", CloseResult::StillOpen, true},
-        {L"saving", CloseResult::Closed, false},       {L"endless", CloseResult::StillOpen, true},
+        {L"saving", CloseResult::Closed, false},       {L"endless", CloseResult::Busy, true},
     };
     for (const auto& test : cases) {
         HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"VitoolBoxTests.FakeAppReady");

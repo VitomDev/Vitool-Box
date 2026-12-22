@@ -160,6 +160,7 @@ std::wstring CloseApp(const InstalledApp& app) {
     switch (CloseProgramsIn(app.location)) {
         case CloseResult::Closed: return {};
         case CloseResult::StillOpen: return L"appOpen";
+        case CloseResult::Busy: return L"appBusy";
         default: return L"closeFailed";
     }
 }

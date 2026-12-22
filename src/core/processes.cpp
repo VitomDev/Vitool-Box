@@ -139,13 +139,14 @@ CloseResult CloseProgramsIn(const std::filesystem::path& folder, const CloseTime
     const auto left = ProcessesIn(folder);
     std::vector<DWORD> hung;
     for (const DWORD id : left) {
-        if (IsHung(id, timeouts.hung) && StaysIdle(id, timeouts)) {
+        const bool silent = IsHung(id, timeouts.hung);
+        if (silent && StaysIdle(id, timeouts)) {
             hung.push_back(id);
             continue;
         }
         if (WindowsOf({id}).empty()) WaitForExit(id, timeouts.exit);
         const auto running = ProcessesIn(folder);
-        if (std::find(running.begin(), running.end(), id) != running.end()) return CloseResult::StillOpen;
+        if (std::find(running.begin(), running.end(), id) != running.end()) return silent && IsHung(id, timeouts.exit) ? CloseResult::Busy : CloseResult::StillOpen;
     }
     if (hung.empty()) return IsRunningFrom(folder) ? CloseResult::StillOpen : CloseResult::Closed;
     // It took a while: one may have come back to life.

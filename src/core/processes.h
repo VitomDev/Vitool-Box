@@ -12,6 +12,7 @@ bool IsRunningFrom(const std::filesystem::path& folder);
 enum class CloseResult {
     Closed,
     StillOpen,   // alive and well: it may be asking about unsaved data
+    Busy,        // without an answer, but doing something: it may be saving
     Failed,      // hung, and it could not be ended
 };
 
