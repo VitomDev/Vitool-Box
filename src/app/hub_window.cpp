@@ -256,6 +256,9 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kShowMessage:
             ShowHub();
             return 0;
+        case kQuitMessage:
+            if (runningOperations_ == 0 && !backupRunning_ && !selfUpdating_) DestroyWindow(window_);
+            return 0;
         case WM_APP_TRAY:
             switch (LOWORD(lParam)) {
                 case NIN_SELECT:

@@ -24,7 +24,9 @@ bool HasWebView2Runtime() {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     const bool background = commandLine && wcsstr(commandLine, vitool::kBackgroundArgument);
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    const DWORD mutexError = GetLastError();
+    // Access denied: it exists too, but it belongs to one running as administrator.
+    if (mutexError == ERROR_ALREADY_EXISTS || (!mutex && mutexError == ERROR_ACCESS_DENIED)) {
         // The running one may be hidden in the notification area: ask it to show itself.
         if (HWND existing = FindWindowW(vitool::HubWindow::kClassName, nullptr); existing && !background) {
             DWORD processId = 0;

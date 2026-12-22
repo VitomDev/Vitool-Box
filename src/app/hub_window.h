@@ -27,6 +27,9 @@ public:
     static constexpr wchar_t kClassName[] = L"VitomDev.VitoolBox";
     // Sent by a second instance to bring this one to the front.
     static constexpr UINT kShowMessage = WM_APP + 10;
+    // Sent by the uninstaller: quit, unless something is under way. WM_CLOSE
+    // only hides the window. Its number is also in installer/VitoolBox.iss.
+    static constexpr UINT kQuitMessage = WM_APP + 11;
 
     // Given by a self-update that failed to the old version it starts again.
     static constexpr wchar_t kUpdateErrorArgument[] = L"--update-error=";

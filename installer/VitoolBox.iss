@@ -69,6 +69,9 @@ Filename: "{app}\VitoolBox.exe"; Description: "Launch {#AppName}"; Flags: nowait
 Filename: "{app}\VitoolBox.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallDelete]
+; Left behind by an update of Vitool Box itself.
+Type: files; Name: "{app}\VitoolBox.exe.old"
+Type: files; Name: "{app}\VitoolBox.exe.new"
 Type: filesandordirs; Name: "{localappdata}\{#AppName}"
 
 [Code]
@@ -87,4 +90,33 @@ begin
   // Give the process a moment to exit after releasing the mutex.
   Sleep(500);
   Result := True;
+end;
+
+// Vitool Box quits when its window gets this message (kQuitMessage in
+// hub_window.h), unless it is installing something or restoring settings.
+function CloseRunningVitoolBox: Boolean;
+var
+  Window: HWND;
+  Attempts: Integer;
+begin
+  Result := True;
+  Window := FindWindowByClassName('VitomDev.VitoolBox');
+  if Window = 0 then Exit;
+  PostMessage(Window, 32779 { WM_APP + 11 }, 0, 0);
+  Attempts := 0;
+  while (FindWindowByClassName('VitomDev.VitoolBox') <> 0) and (Attempts < 50) do
+  begin
+    Sleep(100);
+    Attempts := Attempts + 1;
+  end;
+  Result := FindWindowByClassName('VitomDev.VitoolBox') = 0;
+  // Give the process a moment to exit and its WebView2 to let go of the cache.
+  if Result then Sleep(1500);
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := CloseRunningVitoolBox;
+  if not Result then
+    SuppressibleMsgBox('Vitool Box is still working. Wait until it finishes, or quit it from its icon next to the clock, and uninstall it again.', mbError, MB_OK, IDOK);
 end;
