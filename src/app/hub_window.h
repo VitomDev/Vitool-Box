@@ -44,6 +44,9 @@ private:
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
     void CreateWebView();
+    void WebViewCreationFailed();
+    void OnWebViewFailed(COREWEBVIEW2_PROCESS_FAILED_KIND kind);
+    void CloseWebView();
     void ResizeWebView();
     void OnWebMessage(const std::string& json);
     void Post(const std::string& json);
@@ -78,6 +81,7 @@ private:
     bool startedHidden_ = false;
     bool keepInTray_ = false;   // "Start with Windows": closing hides the window
     bool groupIcons_ = false;   // también se queda en segundo plano
+    bool trayWanted_ = false;
     bool trayVisible_ = false;
     int updateCount_ = 0;
     std::string updateError_;   // why the last self-update failed, for the UI
@@ -85,12 +89,17 @@ private:
     int runningOperations_ = 0;
     bool backupRunning_ = false;    // from picking the file until it is done
     bool selfUpdating_ = false;
+    bool installingUpdate_ = false;   // from here on the update can't go back to the page
     std::filesystem::path restoreZip_;   // picked by the user, waiting for their choice of apps
     UINT taskbarCreated_ = 0;
     HICON icon_ = nullptr;
     HICON badgeIcon_ = nullptr;
     std::map<std::string, std::wstring> strings_;   // tray and dialog texts in the UI language
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> cancels_;
+    bool creatingWebView_ = false;
+    int creationFailures_ = 0;
+    int webViewFailures_ = 0;        // in a row, within a minute of each other
+    ULONGLONG lastWebViewFailure_ = 0;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webView_;
 };

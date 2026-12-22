@@ -63,6 +63,15 @@ bool UpdateWindow::Create(HINSTANCE instance, bool darkMode, std::wstring title,
         Gdiplus::GdiplusStartupInput input;
         if (Gdiplus::GdiplusStartup(&gdiplusToken, &input, nullptr) != Gdiplus::Ok) return false;
     }
+    // Start afresh: the card of an earlier attempt may still be fading out.
+    if (window_) DestroyWindow(window_);
+    closingSince_ = 0;
+    target_ = shown_ = 0;
+    creepUntil_ = -1;
+    status_.clear();
+    delete static_cast<Gdiplus::Bitmap*>(icon_);
+    icon_ = nullptr;
+
     darkMode_ = darkMode;
     title_ = std::move(title);
     subtitle_ = std::move(subtitle);

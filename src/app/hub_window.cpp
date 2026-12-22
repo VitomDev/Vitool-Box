@@ -27,6 +27,12 @@ namespace {
 
 constexpr UINT WM_APP_TASKS = WM_APP + 1;   // something is waiting in tasks_
 constexpr UINT WM_APP_TRAY = WM_APP + 4;
+constexpr UINT_PTR kTrayTimer = 1;
+constexpr UINT_PTR kWebViewTimer = 2;
+constexpr UINT kTrayRetryMs = 3000;
+constexpr UINT kWebViewRetryMs = 1000;
+constexpr int kMaxWebViewFailures = 3;
+constexpr int kMaxCreationAttempts = 5;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1;
 constexpr UINT kMenuCheck = 2;
@@ -226,7 +232,7 @@ LRESULT CALLBACK HubWindow::WindowProc(HWND window, UINT message, WPARAM wParam,
 }
 
 LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == taskbarCreated_ && trayVisible_) {
+    if (message == taskbarCreated_ && trayWanted_) {
         // Explorer restarted: the icon has to be added again.
         trayVisible_ = false;
         SetTrayVisible(true);
@@ -300,6 +306,15 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_APP_TASKS:
             tasks_->Run();
             return 0;
+        case WM_TIMER:
+            if (wParam == kTrayTimer) {
+                KillTimer(window_, kTrayTimer);
+                if (trayWanted_) SetTrayVisible(true);
+            } else if (wParam == kWebViewTimer) {
+                KillTimer(window_, kWebViewTimer);
+                CreateWebView();
+            }
+            return 0;
         case WM_CLOSE:
             if (keepInTray_ || groupIcons_) {
                 ShowWindow(window_, SW_HIDE);
@@ -327,18 +342,29 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 void HubWindow::CreateWebView() {
+    if (creatingWebView_ || controller_ || installingUpdate_) return;
+    creatingWebView_ = true;
     const auto userData = DataDir() / L"WebView2";
-    CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
+    const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [this](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
                 if (FAILED(result) || !environment) {
-                    MessageBoxW(window_, L"Vitool Box could not start its window (WebView2).", L"Vitool Box", MB_ICONERROR);
+                    WebViewCreationFailed();
                     return S_OK;
                 }
-                return environment->CreateCoreWebView2Controller(window_,
+                const HRESULT requested = environment->CreateCoreWebView2Controller(window_,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                         [this](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                            if (FAILED(result) || !controller) return S_OK;
+                            if (FAILED(result) || !controller) {
+                                WebViewCreationFailed();
+                                return S_OK;
+                            }
+                            creatingWebView_ = false;
+                            creationFailures_ = 0;
+                            if (installingUpdate_) {   // it would hold the files the installer replaces
+                                controller->Close();
+                                return S_OK;
+                            }
                             controller_ = controller;
                             controller_->get_CoreWebView2(&webView_);
 
@@ -406,13 +432,67 @@ void HubWindow::CreateWebView() {
                                     }).Get(),
                                 nullptr);
 
+                            webView_->add_ProcessFailed(
+                                Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                    [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                        COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                                        // The view cannot be closed from inside its own event.
+                                        if (SUCCEEDED(args->get_ProcessFailedKind(&kind))) {
+                                            RunOnWindow(window_, tasks_, [this, kind] { OnWebViewFailed(kind); });
+                                        }
+                                        return S_OK;
+                                    }).Get(),
+                                nullptr);
+
                             // A hidden page lets the UI know it runs in the background.
                             controller_->put_IsVisible(IsWindowVisible(window_));
                             ResizeWebView();
                             webView_->Navigate(kStartPage);
                             return S_OK;
                         }).Get());
+                if (FAILED(requested)) WebViewCreationFailed();
+                return S_OK;
             }).Get());
+    if (FAILED(started)) WebViewCreationFailed();
+}
+
+void HubWindow::WebViewCreationFailed() {
+    creatingWebView_ = false;
+    if (installingUpdate_) return;
+    // A browser process that is still closing can hold the profile: try again.
+    if (++creationFailures_ < kMaxCreationAttempts) {
+        SetTimer(window_, kWebViewTimer, kWebViewRetryMs, nullptr);
+        return;
+    }
+    creationFailures_ = 0;   // showing the window starts over
+    MessageBoxW(window_, L"Vitool Box could not start its window (WebView2).", L"Vitool Box", MB_ICONERROR);
+}
+
+void HubWindow::CloseWebView() {
+    if (controller_) controller_->Close();
+    controller_.Reset();
+    webView_.Reset();
+}
+
+// WebView2 restarts its GPU and helper processes by itself. Without the
+// renderer the page has to be loaded again; without the browser process, the
+// whole view has to be created again.
+void HubWindow::OnWebViewFailed(COREWEBVIEW2_PROCESS_FAILED_KIND kind) {
+    const bool browser = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    if (!webView_ || (!browser && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)) return;
+    const ULONGLONG now = GetTickCount64();
+    webViewFailures_ = now - lastWebViewFailure_ < 60 * 1000 ? webViewFailures_ + 1 : 1;
+    lastWebViewFailure_ = now;
+    if (webViewFailures_ > kMaxWebViewFailures) {
+        // It keeps failing: leave it until the window is shown again.
+        CloseWebView();
+    } else if (browser) {
+        CloseWebView();
+        SetTimer(window_, kWebViewTimer, kWebViewRetryMs, nullptr);
+    } else if (FAILED(webView_->Reload())) {
+        CloseWebView();
+        SetTimer(window_, kWebViewTimer, kWebViewRetryMs, nullptr);
+    }
 }
 
 void HubWindow::ResizeWebView() {
@@ -436,7 +516,9 @@ void HubWindow::OnWebMessage(const std::string& json) {
         Post(R"({"type":"hello","version":)" + JsonQuote(VITOOL_VERSION_STRING) + R"(,"startup":)" + JsonQuote(keepInTray_ ? "1" : "0") +
              R"(,"hidden":)" + JsonQuote(startedHidden_ ? "1" : "0") + R"(,"group":)" + JsonQuote(groupIcons_ ? "1" : "0") +
              R"(,"updateError":)" + JsonQuote(updateError_) + "}");
+        // Only for this page: one loaded again after a failure doesn't get them.
         updateError_.clear();
+        startedHidden_ = false;
     } else if (type == "openSmartAppControl") {
         // Windows Security, on the Smart App Control page.
         ShellExecuteW(window_, L"open", L"windowsdefender://smartapp", nullptr, nullptr, SW_SHOWNORMAL);
@@ -620,9 +702,9 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
         FinishSelfUpdate(false, L"saveFailed");
         return;
     }
-    if (controller_) controller_->Close();
-    controller_.Reset();
-    webView_.Reset();
+    installingUpdate_ = true;
+    KillTimer(window_, kWebViewTimer);
+    CloseWebView();
     if (instanceMutex_) {
         ReleaseMutex(instanceMutex_);
         CloseHandle(instanceMutex_);
@@ -637,11 +719,12 @@ void HubWindow::InstallSelfUpdate(const VerifiedSetup& setup) {
 }
 
 void HubWindow::FinishSelfUpdate(bool installed, const std::wstring& error) {
-    if (webView_) {
+    if (!installingUpdate_) {
         // It didn't get to the installer: nothing was touched, carry on and say why.
-        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
         selfUpdating_ = false;
         updateWindow_.Close();
+        if (!webView_) updateError_ = WideToUtf8(error);   // the page is being created again: its "hello" gets it
+        Post(R"({"type":"done","appId":"hub","action":"selfUpdate","error":)" + JsonQuote(WideToUtf8(error)) + "}");
         ShowHub();
         return;
     }
@@ -759,6 +842,7 @@ void HubWindow::FinishBackup(const std::string& json) {
 void HubWindow::ShowHub() {
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     if (controller_) controller_->put_IsVisible(TRUE);
+    CreateWebView();   // only if it was lost
     SetForegroundWindow(window_);
 }
 
@@ -773,6 +857,7 @@ void HubWindow::Quit() {
 }
 
 void HubWindow::SetTrayVisible(bool visible) {
+    trayWanted_ = visible;
     NOTIFYICONDATAW data{sizeof(data)};
     data.hWnd = window_;
     data.uID = kTrayId;
@@ -786,11 +871,15 @@ void HubWindow::SetTrayVisible(bool visible) {
     data.uCallbackMessage = WM_APP_TRAY;
     data.hIcon = icon_;
     wcscpy_s(data.szTip, L"Vitool Box");
-    if (Shell_NotifyIconW(NIM_ADD, &data)) {
+    // When Windows starts the taskbar can be missing or too busy to answer in
+    // time. It may have added the icon anyway: then only NIM_MODIFY works.
+    if (Shell_NotifyIconW(NIM_ADD, &data) || Shell_NotifyIconW(NIM_MODIFY, &data)) {
         data.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &data);
         trayVisible_ = true;
         UpdateTrayIcon();
+    } else {
+        SetTimer(window_, kTrayTimer, kTrayRetryMs, nullptr);
     }
 }
 
