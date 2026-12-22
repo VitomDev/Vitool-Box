@@ -854,6 +854,11 @@ int FakeApp(const std::wstring& manner) {
             if (how == L"asks") ShowWindow(window, SW_SHOWNOACTIVATE);   // "Save before closing?"
             if (how == L"slow") SetTimer(window, 1, 700, nullptr);
             if (how == L"busy") Sleep(3000), DestroyWindow(window);      // it is saving
+            if (how == L"late") DestroyWindow(window);
+            if (how == L"saving" || how == L"endless") {                 // hard at work, without answering
+                for (const auto start = GetTickCount64(); GetTickCount64() - start < (how == L"saving" ? 8000u : 60000u);) {}
+                DestroyWindow(window);
+            }
             if (how == L"hung" || how == L"hungVisible") Sleep(60000);
             return 0;                                                    // "tray" stays, hidden
         }
@@ -871,6 +876,7 @@ int FakeApp(const std::wstring& manner) {
     SetEvent(ready);
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) DispatchMessageW(&message);
+    if (how == L"late") Sleep(1000);
     if (how == L"windowless") Sleep(60000);
     return 0;
 }
@@ -879,12 +885,13 @@ TEST(OnlyAHungAppIsEnded) {
     AppFolder app{};
     const auto exe = app.path / L"Fake.exe";
     CHECK(CopyFileW(OwnPath().c_str(), exe.c_str(), FALSE));
-    const CloseTimeouts timeouts{2500, 1500};
+    const CloseTimeouts timeouts{2500, 1500, 2000, 2000, 7000};
     const struct { const wchar_t* manner; CloseResult result; bool alive; } cases[] = {
         {L"polite", CloseResult::Closed, false},       {L"slow", CloseResult::Closed, false},
         {L"asks", CloseResult::StillOpen, true},       {L"tray", CloseResult::StillOpen, true},
         {L"busy", CloseResult::Closed, false},         {L"hungVisible", CloseResult::StillOpen, true},
-        {L"hung", CloseResult::Closed, false},
+        {L"hung", CloseResult::Closed, false},         {L"windowless", CloseResult::StillOpen, true},
+        {L"saving", CloseResult::Closed, false},       {L"endless", CloseResult::StillOpen, true},
     };
     for (const auto& test : cases) {
         HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"VitoolBoxTests.FakeAppReady");
@@ -905,6 +912,24 @@ TEST(OnlyAHungAppIsEnded) {
         CHECK(test.alive || !alive);
     }
     CHECK(CloseProgramsIn(app.path, timeouts) == CloseResult::Closed);
+
+    // Its windows are gone at once and it ends a second later: it is waited for.
+    CloseTimeouts hurried = timeouts;
+    hurried.close = 200;
+    std::wstring command = L"\"" + exe.wstring() + L"\" --fake-app late";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"VitoolBoxTests.FakeAppReady");
+    CHECK(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process));
+    CHECK(WaitForSingleObject(ready, 30000) == WAIT_OBJECT_0);
+    CloseHandle(ready);
+    CHECK(CloseProgramsIn(app.path, hurried) == CloseResult::Closed);
+    CHECK(WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0);
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    CHECK(code == 0);
 }
 
 TEST(RestoreThatCannotCopyChangesNothing) {

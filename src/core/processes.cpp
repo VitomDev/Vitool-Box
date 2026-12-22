@@ -4,6 +4,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <optional>
 #include <vector>
 
 #include "core/text.h"
@@ -80,6 +81,48 @@ bool IsHung(DWORD id, unsigned long timeout) {
     return true;
 }
 
+// What a process has used so far, of the processor and of the disk.
+struct Usage {
+    unsigned long long processor = 0;
+    unsigned long long operations = 0;
+    bool operator==(const Usage&) const = default;
+};
+
+std::optional<Usage> UsageOf(HANDLE process) {
+    FILETIME created{}, ended{}, kernel{}, user{};
+    IO_COUNTERS io{};
+    if (!GetProcessTimes(process, &created, &ended, &kernel, &user) || !GetProcessIoCounters(process, &io)) return std::nullopt;
+    const auto number = [](const FILETIME& time) { return ULARGE_INTEGER{{time.dwLowDateTime, time.dwHighDateTime}}.QuadPart; };
+    return Usage{number(kernel) + number(user), io.ReadOperationCount + io.WriteOperationCount + io.OtherOperationCount};
+}
+
+// Whether a process that doesn't answer has stopped for good. One that uses
+// the processor or the disk can be saving; if that can't be told, it is.
+bool StaysIdle(DWORD id, const CloseTimeouts& timeouts) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
+    if (!process) return false;
+    bool idle = false;
+    auto last = UsageOf(process);
+    const ULONGLONG start = GetTickCount64();
+    for (ULONGLONG since = start; last && !idle && GetTickCount64() - start < timeouts.busy + timeouts.idle;) {
+        if (WaitForSingleObject(process, 200) == WAIT_OBJECT_0) break;
+        const auto now = UsageOf(process);
+        if (now != last) since = GetTickCount64();
+        last = now;
+        idle = last && GetTickCount64() - since >= timeouts.idle;
+    }
+    CloseHandle(process);
+    return idle;
+}
+
+// Windows can be gone before their process: it gets a moment to end.
+void WaitForExit(DWORD id, unsigned long timeout) {
+    if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, id)) {
+        WaitForSingleObject(process, timeout);
+        CloseHandle(process);
+    }
+}
+
 }  // namespace
 
 bool IsRunningFrom(const std::filesystem::path& folder) {
@@ -94,10 +137,22 @@ CloseResult CloseProgramsIn(const std::filesystem::path& folder, const CloseTime
 
     // All of them are looked at before any is ended.
     const auto left = ProcessesIn(folder);
+    std::vector<DWORD> hung;
     for (const DWORD id : left) {
-        if (!IsHung(id, timeouts.hung)) return IsRunningFrom(folder) ? CloseResult::StillOpen : CloseResult::Closed;
+        if (IsHung(id, timeouts.hung) && StaysIdle(id, timeouts)) {
+            hung.push_back(id);
+            continue;
+        }
+        if (WindowsOf({id}).empty()) WaitForExit(id, timeouts.exit);
+        const auto running = ProcessesIn(folder);
+        if (std::find(running.begin(), running.end(), id) != running.end()) return CloseResult::StillOpen;
     }
-    for (const DWORD id : left) {
+    if (hung.empty()) return IsRunningFrom(folder) ? CloseResult::StillOpen : CloseResult::Closed;
+    // It took a while: one may have come back to life.
+    for (const DWORD id : hung) {
+        if (!IsHung(id, timeouts.exit)) return IsRunningFrom(folder) ? CloseResult::StillOpen : CloseResult::Closed;
+    }
+    for (const DWORD id : hung) {
         if (HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, id)) {
             TerminateProcess(process, 0);
             WaitForSingleObject(process, 3000);
