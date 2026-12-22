@@ -1291,7 +1291,8 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
 
     for (bool made = false; !made;) {
         if (result.saved.empty() && !result.failed.empty()) return giveUp(L"backupFailed");
-        if (result.saved.empty() && !anyInstalled) return giveUp(L"nothingToBackup");
+        // Only the list of apps: better than nothing, but not than another backup.
+        if (result.saved.empty() && (!anyInstalled || FindPath(zip) != RegistryStore::Presence::Missing)) return giveUp(L"nothingToBackup");
         // A backup without one of the apps must not take the place of one that may have it.
         if (!result.failed.empty() && FindPath(zip) != RegistryStore::Presence::Missing) return giveUp(L"backupIncomplete");
         Step(places);

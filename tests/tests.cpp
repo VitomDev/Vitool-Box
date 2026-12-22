@@ -698,6 +698,11 @@ TEST(BackupOfOnlyTheInstalledList) {
     CHECK(InspectBackup(box.zip, box.apps, box.places).apps.empty());
     const auto result = box.Restore();
     CHECK(result.error.empty() && result.restored.empty() && result.installed.size() == 1);
+
+    // It never takes the place of a file that is there.
+    WriteFile(box.zip, "a good backup");
+    CHECK(BackupSettings(box.apps, {L"{11111111-2222-3333-4444-555555555555}"}, box.zip, box.places).error == L"nothingToBackup");
+    CHECK(ReadFile(box.zip) == "a good backup");
 }
 
 TEST(RestoreWithALockedFileChangesNothing) {
