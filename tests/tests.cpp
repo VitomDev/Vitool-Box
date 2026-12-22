@@ -463,6 +463,18 @@ TEST(BackupsThatAreNotOurs) {
     CHECK(box.VaultIs("old") && box.Folders() == 2);
 }
 
+// Windows' tar.exe, as versions up to 1.4.1 used it.
+bool Tar(const std::wstring& arguments) {
+    return _wsystem((L"%SystemRoot%\\System32\\tar.exe " + arguments).c_str()) == 0;
+}
+bool Zip(const fs::path& zip, const fs::path& folder) {
+    return Tar(L"-a -c -f \"" + zip.wstring() + L"\" -C \"" + folder.wstring() + L"\" .");
+}
+bool Unzip(const fs::path& zip, const fs::path& folder) {
+    fs::create_directories(folder);
+    return Tar(L"-x -f \"" + zip.wstring() + L"\" -C \"" + folder.wstring() + L"\"");
+}
+
 TEST(FilesWithAnyNameAreBackedUp) {
     BackupSandbox box;
     // The names of another language, an emoji, folders, and two that look like
@@ -494,13 +506,129 @@ TEST(NamesInAnArchiveStayInTheirFolder) {
     const auto archive = box.root / L"made up";
     WriteFile(archive / L"vitool-backup.txt", "x");
     WriteFile(archive / L"Notes-App" / L"APPDATA" / L"Notes" / L"~v1", "evil");
-    const std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
+    WriteFile(archive / L"Vault-App" / L"LOCALAPPDATA" / L"Vault" / L"~v2", "good");
     for (const char* name : {"..\\..\\x", "../x", "C:x", "..", ""}) {
-        WriteFile(archive / L"file-names.txt", std::string("1\t") + name + "\n");
+        WriteFile(archive / L"file-names.txt", std::string("1\t") + name + "\n2\tvault.dat\n");
         fs::remove(box.zip);
-        CHECK(_wsystem(command.c_str()) == 0);
-        CHECK(box.Restore().error == L"notABackup" && box.NotesAre("old") && box.VaultIs("old"));
+        CHECK(Zip(box.zip, archive));
+        const auto result = box.Restore();
+        CHECK(result.failed.size() == 1 && result.failed[0].app == L"Notes-App" && result.failed[0].error == L"restoreInvalid" && box.NotesAre("old"));
+        CHECK((result.restored == Names{L"Vault-App"}) && ReadFile(box.vault / L"vault.dat") == "good");
     }
+}
+
+// Any path, however long.
+fs::path Long(const fs::path& path) {
+    return L"\\\\?\\" + path.wstring();
+}
+
+TEST(LongPathsAreBackedUp) {
+    BackupSandbox box;
+    const std::wstring letters(49, L'd'), accents(49, L'\u00f1'), japanese(49, L'\u65e5');
+    const std::vector<fs::path> files{
+        std::wstring(240 - box.vault.wstring().size(), L'\u00f1'),   // just within what Windows takes without asking
+        std::wstring(240 - box.vault.wstring().size(), L'f'),
+        fs::path(letters) / letters / letters / letters / letters / letters / L"plain.txt",
+        fs::path(accents) / letters / accents / letters / japanese / L"\u65e5.txt",
+        std::wstring(250, L'x'),
+    };
+    const auto write = [&](const std::string& text) {
+        for (const auto& file : files) {
+            auto folder = Long(box.vault);
+            for (const auto& part : file.parent_path()) CreateDirectoryW((folder /= part).c_str(), nullptr);
+            std::ofstream(Long(box.vault / file), std::ios::binary) << text;
+        }
+    };
+    const auto are = [&](const fs::path& folder, const std::string& text) {
+        return std::all_of(files.begin(), files.end(), [&](const fs::path& file) { return ReadFile(Long(folder / file)) == text; });
+    };
+    write("old");
+    CHECK(are(box.vault, "old"));
+    const auto saved = box.Backup();
+    CHECK(saved.error.empty() && saved.failed.empty() && saved.saved.size() == 3);
+    CHECK((InspectBackup(box.zip, box.apps, box.places).apps == saved.saved));
+    write("new");
+    const auto result = box.Restore();
+    CHECK(result.restored.size() == 3 && result.failed.empty() && are(box.vault, "old") && are(result.kept[0], "new"));
+
+    // tar.exe never sees a path it may not be able to write.
+    CHECK(Unzip(box.zip, box.root / L"x"));
+    for (const auto& entry : fs::recursive_directory_iterator(box.root / L"x")) CHECK(entry.path().wstring().size() < 259);
+    std::error_code ignored;
+    fs::remove_all(Long(box.root), ignored);
+}
+
+TEST(OlderVersionsReadTheNamesTheyCould) {
+    BackupSandbox box;
+    // Whatever the language of Windows, its own letters.
+    const bool western = GetACP() == 1252;
+    WriteFile(box.vault / L"contrase\u00f1as" / L"\u00fc.txt", "x");
+    WriteFile(box.vault / L"\u20ac \u017e.txt", "x");
+    WriteFile(box.vault / L"e\u0301.txt", "x");
+    WriteFile(box.vault / L"\u0142.txt", "x");
+    CHECK(box.Backup().failed.empty());
+    CHECK(Unzip(box.zip, box.root / L"x"));
+    const auto vault = box.root / L"x" / L"Vault-App" / L"LOCALAPPDATA" / L"Vault";
+    CHECK(fs::exists(vault / L"vault.dat"));
+    CHECK(!western || (fs::exists(vault / L"contrase\u00f1as" / L"\u00fc.txt") && fs::exists(vault / L"\u20ac \u017e.txt")));
+    CHECK(!western || (!fs::exists(vault / L"\u0142.txt") && !fs::exists(vault / L"l.txt")));
+    CHECK(ReadFile(box.root / L"x" / L"file-names.txt").find(WideToUtf8(L"\te\u0301.txt\n")) != std::string::npos);
+    CHECK(box.Restore().restored.size() == 3 && ReadFile(box.vault / L"e\u0301.txt") == "x");
+}
+
+TEST(WhatIsWrongWithAnAppStaysWithIt) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    const auto archive = box.root / L"x";
+    CHECK(Unzip(box.zip, archive));
+    const auto file = archive / L"Vault-App" / L"LOCALAPPDATA" / L"Vault" / L"vault.dat";
+    const auto check = [&] {
+        fs::remove(box.zip);
+        CHECK(Zip(box.zip, archive));
+        box.Write("new");
+        CHECK(InspectBackup(box.zip, box.apps, box.places).apps.size() == 3);
+        const auto result = box.Restore();
+        CHECK(result.failed.size() == 1 && result.failed[0].app == L"Vault-App" && result.failed[0].error == L"restoreInvalid" && box.VaultIs("new"));
+        CHECK((result.restored == Names{L"Notes-App", L"Meter-App"}) && box.NotesAre("old"));
+        for (const auto& path : result.kept) fs::remove_all(path);
+    };
+    WriteFile(file, "bad");
+    check();
+    fs::remove(file);
+    check();
+    fs::remove_all(archive / L"Vault-App");
+    check();
+}
+
+TEST(ABackupIsCheckedBeforeItIsGood) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    const auto old = ReadFile(box.zip);
+    // Half of a character can't be written in the archive: that app is named.
+    WriteFile(box.notes / L"\xD83D.txt", "x");
+    auto saved = box.Backup();
+    CHECK(saved.error == L"backupIncomplete" && saved.failed.size() == 1 && saved.failed[0].app == L"Notes-App" && saved.failed[0].error == L"backupFile");
+    CHECK(ReadFile(box.zip) == old);
+    fs::remove(box.zip);
+    saved = box.Backup();
+    CHECK(saved.error.empty() && saved.failed.size() == 1 && (saved.saved == Names{L"Vault-App", L"Meter-App"}));
+    CHECK((InspectBackup(box.zip, box.apps, box.places).apps == saved.saved));
+    fs::remove(box.notes / L"\xD83D.txt");
+
+    // The one that doesn't come out as it went in is left out, and so is the
+    // one tar.exe can't read.
+    const auto notes = box.places.staging / L"1" / L"archive" / L"Notes-App" / L"APPDATA" / L"Notes" / L"caf\u00e9.txt";
+    int times = 0;
+    box.places.onStep = [&] { if (++times == 1) WriteFile(notes, "bad"); };
+    fs::remove(box.zip);
+    saved = box.Backup();
+    CHECK(times == 2 && saved.error.empty() && saved.failed.size() == 1 && saved.failed[0].app == L"Notes-App" && saved.saved.size() == 2);
+    std::optional<LockedFile> lock;
+    box.places.onStep = [&] { if (++times == 3) lock.emplace(notes); else lock.reset(); };
+    fs::remove(box.zip);
+    saved = box.Backup();
+    lock.reset();
+    CHECK(times == 4 && saved.error == L"backupFailed" && saved.failed.size() == 1 && saved.failed[0].app == L"Notes-App" && !fs::exists(box.zip));
 }
 
 TEST(BackupsOfOlderVersionsAreRestored) {
@@ -509,8 +637,7 @@ TEST(BackupsOfOlderVersionsAreRestored) {
     const auto archive = box.root / L"older";
     WriteFile(archive / L"vitool-backup.txt", "x");
     WriteFile(archive / L"Notes-App" / L"APPDATA" / L"Notes" / L"caf\u00e9.txt", "older");
-    const std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
-    CHECK(_wsystem(command.c_str()) == 0);
+    CHECK(Zip(box.zip, archive));
     CHECK((box.Restore().restored == Names{L"Notes-App"}) && box.NotesAre("older"));
 }
 
@@ -992,8 +1119,7 @@ TEST(RegistryFilesOfOtherKeysAreRefused) {
     WriteFile(archive / L"vitool-backup.txt", "x");
     WriteFile(archive / L"Vault-App" / L"LOCALAPPDATA" / L"Vault" / L"vault.dat", "evil");
     WriteFile(archive / L"Vault-App" / L"registry" / L"Vault.reg", "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Other]\r\n");
-    std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
-    CHECK(_wsystem(command.c_str()) == 0);
+    CHECK(Zip(box.zip, archive));
     const auto result = box.Restore();
     CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreInvalid" && box.VaultIs("old"));
 }
@@ -1002,14 +1128,14 @@ TEST(AppsThatCannotBeCopiedAreLeftOutOfTheBackup) {
     BackupSandbox box;
     LockedFile lock(box.vault / L"vault.dat");
     const auto partial = box.Backup();
-    CHECK(partial.error.empty() && (partial.failed == Names{L"Vault-App"}) && (partial.saved == Names{L"Notes-App", L"Meter-App"}));
+    CHECK(partial.error.empty() && partial.failed.size() == 1 && partial.failed[0].app == L"Vault-App" && partial.failed[0].error == L"backupCopy" && (partial.saved == Names{L"Notes-App", L"Meter-App"}));
     CHECK((InspectBackup(box.zip, box.apps, box.places).apps == partial.saved));
 
     // A backup that is already there may have that app: it stays.
     const auto size = fs::file_size(box.zip);
     const auto time = fs::last_write_time(box.zip);
     const auto again = box.Backup();
-    CHECK(again.error == L"backupIncomplete" && again.saved.empty() && (again.failed == Names{L"Vault-App"}));
+    CHECK(again.error == L"backupIncomplete" && again.saved.empty() && again.failed.size() == 1);
     CHECK(fs::file_size(box.zip) == size && fs::last_write_time(box.zip) == time);
 
     // Complete, it takes its place.

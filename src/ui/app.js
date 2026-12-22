@@ -1459,11 +1459,16 @@ function repoNames(list) {
 // What a backup did, line by line: what it saved and what it could not.
 function backupReport(message) {
   const saved = repoNames(message.apps);
-  const failed = repoNames(message.failed);
+  const problems = (message.failed || '').split('\n').filter(Boolean).map((line) => line.split('\t'));
+  // A file in use is what usually happens; anything else has a line of its own.
+  const failed = repoNames(problems.filter(([, error]) => error === 'backupCopy').map(([repo]) => repo).join(','));
   const lines = [];
   if (message.error) lines.push({ error: true, text: errorText(message.error) });
   else lines.push({ error: false, text: saved ? t('backupDone', { apps: saved }) : t('backupListOnly') });
   if (failed) lines.push({ error: true, text: t('backupNotSaved', { apps: failed }) });
+  for (const [repo, error] of problems) {
+    if (error !== 'backupCopy') lines.push({ error: true, text: `${repoName(repo)}: ${errorText(error)}` });
+  }
   return { lines };
 }
 

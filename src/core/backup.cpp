@@ -9,7 +9,9 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 
+#include "core/download.h"
 #include "core/packages.h"
 #include "core/paths.h"
 #include "core/processes.h"
@@ -28,6 +30,9 @@ constexpr wchar_t kInstalledList[] = L"installed-apps.txt";
 // One per line: "1\tname".
 constexpr wchar_t kFileNames[] = L"file-names.txt";
 constexpr wchar_t kRenamed[] = L"~v";
+// What each app has in the archive, with its original names: how many lines
+// follow, and one per file or folder, "SHA-256\tpath" or "folder\tpath".
+constexpr wchar_t kContents[] = L"file-list.txt";
 constexpr DWORD kToolTimeout = 10 * 60 * 1000;
 
 enum class Place { Roaming, Local, Registry };
@@ -61,6 +66,10 @@ fs::path KnownFolder(REFKNOWNFOLDERID id) {
     return result;
 }
 
+void Step(const BackupPlaces& places) {
+    if (places.onStep) places.onStep();
+}
+
 const fs::path& RootOf(Place place, const BackupPlaces& places) {
     return place == Place::Roaming ? places.roaming : places.local;
 }
@@ -73,6 +82,13 @@ fs::path SystemTool(const wchar_t* exe) {
     wchar_t folder[MAX_PATH];
     const UINT length = GetSystemDirectoryW(folder, ARRAYSIZE(folder));
     return fs::path(std::wstring(folder, length)) / exe;
+}
+
+// Any path, however long: without this prefix many PCs stop at 259 characters.
+fs::path Long(fs::path path) {
+    const auto text = path.make_preferred().wstring();
+    if (!path.is_absolute() || StartsWith(text, L"\\\\?\\")) return path;
+    return StartsWith(text, L"\\\\") ? L"\\\\?\\UNC" + text.substr(1) : L"\\\\?\\" + text;
 }
 
 // Runs one of Windows' command-line tools without a console window.
@@ -103,21 +119,22 @@ std::wstring Quoted(const fs::path& path) {
 }
 
 // An empty folder of its own for each run: files a previous one could not
-// delete must not end up in this one.
+// delete must not end up in this one. Its name is short, as tar.exe can be
+// limited to 259 characters.
 class Staging {
 public:
     explicit Staging(const fs::path& root) {
         std::error_code error;
-        fs::remove_all(root, error);
+        fs::remove_all(Long(root), error);
         fs::create_directories(root, error);
-        for (int attempt = 0; attempt < 100 && !ready_; ++attempt) {
-            path_ = root / (std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64() + attempt));
+        for (int number = 1; number <= 100 && !ready_; ++number) {
+            path_ = root / std::to_wstring(number);
             ready_ = CreateDirectoryW(path_.c_str(), nullptr) != FALSE;
         }
     }
     ~Staging() {
         std::error_code ignored;
-        if (ready_) fs::remove_all(path_, ignored);
+        if (ready_) fs::remove_all(Long(path_), ignored);
     }
     Staging(const Staging&) = delete;
     Staging& operator=(const Staging&) = delete;
@@ -132,9 +149,10 @@ private:
 
 bool CopyFolder(const fs::path& from, const fs::path& to) {
     std::error_code error;
-    fs::create_directories(to, error);
+    fs::create_directories(to.parent_path(), error);
     if (error) return false;
-    fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+    // Nothing is overwritten: there is nothing there, unless something is wrong.
+    fs::copy(Long(from), Long(to), fs::copy_options::recursive, error);
     return !error;
 }
 
@@ -142,7 +160,7 @@ bool CopyFolder(const fs::path& from, const fs::path& to) {
 // copied. A virus scanner can hold a file for a moment, so it insists a little.
 bool Move(const fs::path& from, const fs::path& to) {
     for (int attempt = 0; attempt < 15; ++attempt) {
-        if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
+        if (MoveFileExW(Long(from).c_str(), Long(to).c_str(), 0)) return true;
         const DWORD error = GetLastError();
         if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) return false;
         Sleep(200);
@@ -153,7 +171,7 @@ bool Move(const fs::path& from, const fs::path& to) {
 // Presence of a file or folder; Unknown when Windows won't say.
 RegistryStore::Presence FindPath(const fs::path& path) {
     std::error_code error;
-    const auto type = fs::symlink_status(path, error).type();
+    const auto type = fs::symlink_status(Long(path), error).type();
     if (type == fs::file_type::not_found) return RegistryStore::Presence::Missing;
     return type == fs::file_type::none ? RegistryStore::Presence::Unknown : RegistryStore::Presence::Present;
 }
@@ -198,11 +216,57 @@ public:
     }
 };
 
+// "Name.txt", then "Name 2.txt", "Name 3.txt"...
+fs::path FreeName(const fs::path& name, const std::wstring& ending) {
+    for (int number = 1;; ++number) {
+        fs::path candidate = name;
+        candidate += (number > 1 ? L" " + std::to_wstring(number) : std::wstring()) + ending;
+        if (number == 1000 || FindPath(candidate) == RegistryStore::Presence::Missing) return candidate;
+    }
+}
+
+// Whether every character of a name is one of a code page of Windows.
+bool IsInCodePage(const std::wstring& name, UINT page) {
+    if (page == 0 || page == CP_UTF8) return false;   // tar.exe was not made for it
+    BOOL replaced = FALSE;
+    std::string bytes(name.size() * 4, '\0');
+    const int length = WideCharToMultiByte(page, WC_NO_BEST_FIT_CHARS, name.data(), static_cast<int>(name.size()), bytes.data(), static_cast<int>(bytes.size()),
+                                           nullptr, &replaced);
+    if (length <= 0 || replaced) return false;
+    bytes.resize(length);
+    // Half of a character can look like a separator (in Japanese, for one).
+    return bytes.find('\\') == std::string::npos && bytes.find('/') == std::string::npos;
+}
+
+// The code page of the programs of Windows. This one can have another.
+UINT CodePageOf(const wchar_t* locale) {
+    UINT page = 0;
+    GetLocaleInfoEx(locale, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<PWSTR>(&page), sizeof(page) / sizeof(wchar_t));
+    return page;
+}
+
+// Names Windows reserves, or trims, unless they are asked for with Long.
+bool IsSpecialName(const std::wstring& name) {
+    if (name.back() == L' ' || name.back() == L'.') return true;
+    auto base = ToLower(name.substr(0, name.find(L'.')));
+    while (!base.empty() && base.back() == L' ') base.pop_back();
+    if (base == L"con" || base == L"prn" || base == L"aux" || base == L"nul" || base == L"conin$" || base == L"conout$") return true;
+    return base.size() == 4 && (StartsWith(base, L"com") || StartsWith(base, L"lpt"));
+}
+
 // tar.exe only knows the characters of the language of Windows: with any other
-// in a name it crashes, or skips the file. So those names (all that are not
-// plain ASCII, as the archive can be read on another PC) are written apart.
+// in a name it crashes, skips the file or writes a similar one. Those names are
+// written apart. The rest stay as they are, for the versions of Vitool Box
+// that don't know about that.
 bool HasPlainName(const std::wstring& name) {
-    return std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= 0x20 && c < 0x7F; }) && !StartsWith(name, kRenamed);
+    if (name.empty() || StartsWith(ToLower(name), kRenamed) || IsSpecialName(name)) return false;
+    if (std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= 0x20 && c < 0x7F; })) return true;
+    // Accents apart from their letter come back joined to it.
+    if (std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 0x20 || (c >= 0x7F && c < 0xA0); }) ||
+        !IsNormalizedString(NormalizationC, name.data(), static_cast<int>(name.size()))) {
+        return false;
+    }
+    return IsInCodePage(name, CodePageOf(LOCALE_NAME_SYSTEM_DEFAULT)) && IsInCodePage(name, CodePageOf(LOCALE_NAME_USER_DEFAULT));
 }
 
 bool IsFileName(const std::wstring& name) {
@@ -210,69 +274,224 @@ bool IsFileName(const std::wstring& name) {
     return std::none_of(name.begin(), name.end(), [](wchar_t c) { return c < 0x20 || std::wstring_view(L"<>:\"/\\|?*").find(c) != std::wstring_view::npos; });
 }
 
-// Everything inside a folder, what is in a subfolder before the subfolder.
-bool ListInside(const fs::path& folder, std::vector<fs::path>& paths) {
+struct Item {
+    fs::path path;
+    bool folder;
+};
+
+// What is directly inside a folder.
+bool ListFolder(const fs::path& folder, std::vector<Item>& items) {
     std::error_code error;
-    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        if (it->symlink_status(error).type() == fs::file_type::directory && !ListInside(it->path(), paths)) return false;
+    for (fs::directory_iterator it(Long(folder), error), end; !error && it != end; it.increment(error)) {
+        const auto type = it->symlink_status(error).type();
         if (error) return false;
-        paths.push_back(it->path());
+        items.push_back({it->path(), type == fs::file_type::directory});
     }
     return !error;
 }
 
-// Gives plain names to what is in a folder, adding the original ones to names.
-bool UsePlainNames(const fs::path& folder, std::vector<std::wstring>& names) {
-    std::vector<fs::path> paths;
-    if (!ListInside(folder, paths)) return false;
-    for (const auto& path : paths) {
-        const auto name = path.filename().wstring();
-        if (HasPlainName(name)) continue;
-        // Half a surrogate pair is valid in a name, but can't be written down.
-        if (!IsFileName(name) || Utf8ToWide(WideToUtf8(name)) != name) return false;
-        names.push_back(name);
-        if (!Move(path, path.parent_path() / (kRenamed + std::to_wstring(names.size())))) return false;
+// Every file and folder of an app, by its path in the archive.
+using Contents = std::map<std::wstring, std::string>;
+
+bool AddContents(const fs::path& folder, const std::wstring& name, Contents& contents) {
+    contents[name] = "folder";
+    std::vector<Item> items;
+    if (!ListFolder(folder, items)) return false;
+    for (const auto& item : items) {
+        const auto inside = name + L"\\" + item.path.filename().wstring();
+        if (item.folder) {
+            if (!AddContents(item.path, inside, contents)) return false;
+        } else if ((contents[inside] = Sha256File(item.path)).empty()) {
+            return false;
+        }
     }
     return true;
 }
 
-// The other way round, in an archive that was extracted.
-bool UseOriginalNames(const fs::path& archive) {
-    std::error_code ignored;
-    const auto file = archive / kFileNames;
-    if (!fs::exists(file, ignored)) return true;
+// tar.exe can be limited to paths of 259 characters, and the archive may be
+// opened on a PC where they start with a longer one.
+size_t RoomIn(const fs::path& archive) {
+    const size_t used = archive.wstring().size() + 1 + 25;
+    return used < 199 ? 259 - used : 60;
+}
+
+struct PlainNames {
+    std::vector<std::wstring> originals;
+    size_t room = 0;
+};
+
+// Gives plain, short names to what is in a folder, adding the original ones to
+// names. length is the one of the folder's path in the archive with its
+// original names, and longest becomes that of the longest one inside.
+bool UsePlainNames(const fs::path& folder, size_t length, PlainNames& names, size_t& longest) {
+    std::vector<Item> items;
+    if (!ListFolder(folder, items)) return false;
+    for (const auto& item : items) {
+        const auto name = item.path.filename().wstring();
+        const size_t own = length + 1 + name.size();
+        size_t deepest = own;
+        if (item.folder && !UsePlainNames(item.path, own, names, deepest)) return false;
+        longest = (std::max)(longest, deepest);
+        const bool tooLong = deepest > names.room && own > names.room / 2 && name.size() > 8;
+        if (HasPlainName(name) && !tooLong) continue;
+        // Half a surrogate pair is valid in a name, but can't be written down.
+        if (!IsFileName(name) || Utf8ToWide(WideToUtf8(name)) != name) return false;
+        names.originals.push_back(name);
+        if (!Move(item.path, item.path.parent_path() / (kRenamed + std::to_wstring(names.originals.size())))) return false;
+    }
+    return true;
+}
+
+// The length of the longest path inside a folder, or nothing if it can't be read.
+std::optional<size_t> LongestPath(const fs::path& folder, size_t length) {
+    std::vector<Item> items;
+    if (!ListFolder(folder, items)) return std::nullopt;
+    size_t longest = length;
+    for (const auto& item : items) {
+        const size_t own = length + 1 + item.path.filename().wstring().size();
+        const auto deepest = item.folder ? LongestPath(item.path, own) : own;
+        if (!deepest) return std::nullopt;
+        longest = (std::max)(longest, *deepest);
+    }
+    return longest;
+}
+
+// An archive once extracted. The apps are the folders in it.
+struct Archive {
+    fs::path folder;
+    std::set<std::wstring> damaged;   // apps that are not as they were saved, in lower case
+};
+
+// The other way round, for what is in one folder. False if one is not known.
+bool UseOriginalNames(const fs::path& folder, const std::map<std::wstring, std::wstring>& names) {
+    std::vector<Item> items;
+    if (!ListFolder(folder, items)) return false;
+    bool all = true;
+    for (const auto& item : items) {
+        if (item.folder) all = UseOriginalNames(item.path, names) && all;
+        const auto name = item.path.filename().wstring();
+        if (!StartsWith(name, kRenamed)) continue;
+        const auto original = names.find(name);
+        all = original != names.end() && Move(item.path, item.path.parent_path() / original->second) && all;
+    }
+    return all;
+}
+
+// What the archive should have of each app. Nothing if the list is not whole.
+std::optional<std::map<std::wstring, Contents>> ReadContents(const fs::path& file) {
+    std::ifstream list(file, std::ios::binary);
+    std::string line;
+    if (!list || !std::getline(list, line)) return std::nullopt;
+    const auto count = std::strtoull(line.c_str(), nullptr, 10);
+    std::map<std::wstring, Contents> apps;
+    unsigned long long read = 0;
+    for (; std::getline(list, line); ++read) {
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos) return std::nullopt;
+        const auto path = Utf8ToWide(std::string_view(line).substr(tab + 1));
+        apps[path.substr(0, path.find(L'\\'))][path] = line.substr(0, tab);
+    }
+    return read == count ? std::optional(std::move(apps)) : std::nullopt;
+}
+
+// Extracts one of the zips in the staging folder and checks each app, so what
+// is wrong with one doesn't affect the others. tar.exe works inside that
+// folder, with short names: the user's own can be one it can't handle. False
+// if it is not one of our archives. exact: nothing can be there that is not in
+// the list, as in an archive that was just made.
+bool OpenArchive(const Staging& staging, const wchar_t* zip, const wchar_t* folder, bool exact, Archive& archive) {
+    std::error_code error;
+    archive.folder = staging.Path() / folder;
+    if (!fs::create_directory(archive.folder, error)) return false;
+    const bool whole = RunTool(L"tar.exe", std::wstring(L"-x -f ") + zip + L" -C " + folder, staging.Path());
+    if (!fs::is_regular_file(archive.folder / kMarker, error)) return false;
+    const auto contents = ReadContents(archive.folder / kContents);
+    // Without the list there is no way to know which app has what is missing.
+    if (!contents && (!whole || exact)) return false;
+
     std::map<std::wstring, std::wstring> names;
-    {
-        std::ifstream list(file, std::ios::binary);
+    const bool renamed = fs::exists(archive.folder / kFileNames, error);
+    if (renamed) {
+        std::ifstream list(archive.folder / kFileNames, std::ios::binary);
         std::string line;
         while (std::getline(list, line)) {
             const auto tab = line.find('\t');
-            if (tab == std::string::npos) return false;
+            if (tab == std::string::npos) continue;
             const auto name = Utf8ToWide(std::string_view(line).substr(tab + 1));
-            if (!IsFileName(name)) return false;
-            names[kRenamed + Utf8ToWide(std::string_view(line).substr(0, tab))] = name;
+            if (IsFileName(name)) names[kRenamed + Utf8ToWide(std::string_view(line).substr(0, tab))] = name;
         }
     }
-    std::vector<fs::path> paths;
-    if (!ListInside(archive, paths)) return false;
-    for (const auto& path : paths) {
-        const auto name = names.find(path.filename().wstring());
-        if (name != names.end() && !Move(path, path.parent_path() / name->second)) return false;
+    std::vector<Item> items;
+    if (!ListFolder(archive.folder, items)) return false;
+    for (const auto& item : items) {
+        const auto app = item.path.filename().wstring();
+        if (!item.folder) continue;
+        if ((renamed && !UseOriginalNames(item.path, names)) || (contents && !contents->contains(app) && (!whole || exact))) archive.damaged.insert(ToLower(app));
+    }
+    if (!contents) return true;
+    for (const auto& [app, expected] : *contents) {
+        Contents found;
+        if (AddContents(archive.folder / app, app, found) && (!exact || found.size() == expected.size()) &&
+            std::all_of(expected.begin(), expected.end(), [&](const auto& item) {
+                const auto same = found.find(item.first);
+                return same != found.end() && same->second == item.second;
+            })) {
+            continue;
+        }
+        archive.damaged.insert(ToLower(app));
     }
     return true;
 }
 
-// The archive's files, when it is one of ours. tar.exe works inside the
-// staging folder, with short names: the user's own can be one it can't handle.
-bool OpenArchive(const fs::path& zip, const Staging& staging, fs::path& archive) {
+// The same with a file of the user.
+bool OpenBackup(const fs::path& zip, const Staging& staging, Archive& archive) {
     std::error_code error;
-    archive = staging.Path() / L"archive";
-    if (!staging.Ready() || !fs::create_directory(archive, error)) return false;
-    const auto copy = staging.Path() / L"backup.zip";
-    if (!fs::copy_file(zip, copy, error)) return false;
-    const bool opened = RunTool(L"tar.exe", L"-x -f backup.zip -C archive", staging.Path());
-    fs::remove(copy, error);
-    return opened && fs::is_regular_file(archive / kMarker, error) && UseOriginalNames(archive);
+    if (!staging.Ready() || !fs::copy_file(Long(zip), staging.Path() / L"backup.zip", error)) return false;
+    const bool opened = OpenArchive(staging, L"backup.zip", L"archive", false, archive);
+    fs::remove(staging.Path() / L"backup.zip", error);
+    return opened;
+}
+
+// Makes backup.zip out of the archive folder and opens it again to check it.
+// Returns the apps that are not in it as they should, or nothing if it could
+// not be made and no app is to blame.
+std::optional<std::set<std::wstring>> MakeArchive(const Staging& staging, const PlainNames& names, const std::map<std::wstring, Contents>& contents) {
+    const auto folder = staging.Path() / L"archive";
+    {
+        std::ofstream list(folder / kFileNames, std::ios::binary);
+        for (size_t i = 0; i < names.originals.size(); ++i) list << i + 1 << "\t" << WideToUtf8(names.originals[i]) << "\n";
+        std::ofstream files(folder / kContents, std::ios::binary);
+        size_t count = 0;
+        for (const auto& [app, items] : contents) count += items.size();
+        files << count << "\n";
+        for (const auto& [app, items] : contents) {
+            for (const auto& [path, hash] : items) files << hash << "\t" << WideToUtf8(path) << "\n";
+        }
+        list.close();
+        files.close();
+        if (!list || !files) return std::nullopt;
+    }
+    const auto check = [&](const std::wstring& what, Archive& made) {
+        std::error_code ignored;
+        fs::remove(staging.Path() / L"backup.zip", ignored);
+        // In UTF-8 the names don't depend on the language of the console.
+        const bool good = RunTool(L"tar.exe", L"-a -c --options zip:hdrcharset=UTF-8 -f backup.zip -C archive " + what, staging.Path()) &&
+                          OpenArchive(staging, L"backup.zip", L"check", true, made);
+        fs::remove_all(Long(staging.Path() / L"check"), ignored);
+        return good;
+    };
+    Archive all;
+    if (check(L".", all)) return all.damaged;
+    // One by one, to find which it was, if it can be made without any.
+    const auto lists = std::wstring(kMarker) + L" " + kFileNames + L" " + kContents;
+    Archive none;
+    if (!check(lists, none)) return std::nullopt;
+    std::set<std::wstring> damaged;
+    for (const auto& [app, items] : contents) {
+        Archive one;
+        if (!check(lists + L" \"./" + app + L"\"", one) || one.damaged.contains(ToLower(app))) damaged.insert(ToLower(app));
+    }
+    return damaged.empty() ? std::nullopt : std::optional(damaged);
 }
 
 std::vector<std::wstring> ReadInstalledList(const fs::path& file) {
@@ -325,18 +544,19 @@ struct RestoreStep {
 };
 
 // What the archive has of an app. False if a part of it is not acceptable.
-bool FindSteps(const BackupApp& app, const fs::path& archive, const BackupPlaces& places, std::vector<RestoreStep>& steps) {
+bool FindSteps(const BackupApp& app, const Archive& archive, const BackupPlaces& places, std::vector<RestoreStep>& steps) {
     std::error_code ignored;
+    if (archive.damaged.contains(ToLower(app.name))) return false;
     for (const auto& text : app.entries) {
         const auto entry = ParseEntry(text);
         if (!entry) continue;
         RestoreStep step{*entry};
         if (entry->place == Place::Registry) {
-            step.source = archive / app.name / L"registry" / (entry->name + L".reg");
+            step.source = archive.folder / app.name / L"registry" / (entry->name + L".reg");
             if (!fs::is_regular_file(step.source, ignored)) continue;
             if (!RegFileOnlyTouches(ReadRegFile(step.source), FullKey(entry->name))) return false;
         } else {
-            step.source = archive / app.name / FolderInArchive(entry->place) / entry->name;
+            step.source = archive.folder / app.name / FolderInArchive(entry->place) / entry->name;
             if (!fs::is_directory(step.source, ignored)) continue;
             const auto& root = RootOf(entry->place, places);
             if (root.empty()) return false;
@@ -349,14 +569,6 @@ bool FindSteps(const BackupApp& app, const fs::path& archive, const BackupPlaces
 
 constexpr wchar_t kFresh[] = L".vitool-restoring";
 constexpr wchar_t kBeforeRestore[] = L" (before restore ";
-
-fs::path FreeName(const fs::path& name, const std::wstring& ending) {
-    for (int number = 1;; ++number) {
-        fs::path candidate = name;
-        candidate += (number > 1 ? L" " + std::to_wstring(number) : std::wstring()) + ending;
-        if (number == 1000 || FindPath(candidate) == RegistryStore::Presence::Missing) return candidate;
-    }
-}
 
 // "Name (before restore 2026-12-22 18.30.45)", next to the original.
 fs::path DatedName(const fs::path& original, const wchar_t* label, const std::wstring& extension) {
@@ -373,10 +585,6 @@ fs::path InterruptedName(const fs::path& original, const std::wstring& extension
     return DatedName(original, L" (interrupted restore ", extension);
 }
 
-void Step(const BackupPlaces& places) {
-    if (places.onStep) places.onStep();
-}
-
 bool SameFile(const fs::path& a, const fs::path& b) {
     std::ifstream first(a, std::ios::binary), second(b, std::ios::binary);
     if (!first || !second) return false;
@@ -389,7 +597,7 @@ bool SameFile(const fs::path& a, const fs::path& b) {
 // be read counts as written.
 bool ChangedSince(const fs::path& folder, unsigned long long time) {
     std::error_code error;
-    for (fs::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+    for (fs::recursive_directory_iterator it(Long(folder), error), end; !error && it != end; it.increment(error)) {
         if (it->is_directory(error)) continue;
         WIN32_FILE_ATTRIBUTE_DATA data{};
         if (!GetFileAttributesExW(it->path().c_str(), GetFileExInfoStandard, &data)) return true;
@@ -511,7 +719,7 @@ bool DeleteCopies(const RestoreJournal& journal) {
     std::error_code ignored;
     for (const auto& step : journal.steps) {
         if (step.fresh.empty()) continue;
-        fs::remove_all(step.fresh, ignored);
+        fs::remove_all(Long(step.fresh), ignored);
         deleted = FindPath(step.fresh) == Presence::Missing && deleted;
     }
     return deleted;
@@ -537,7 +745,7 @@ std::wstring NotUndone(const RestoreJournal& journal) {
     return error;
 }
 
-void RestoreApp(const BackupApp& app, const fs::path& archive, const BackupPlaces& places, const std::function<std::wstring(const BackupApp&)>& before,
+void RestoreApp(const BackupApp& app, const Archive& archive, const BackupPlaces& places, const std::function<std::wstring(const BackupApp&)>& before,
                 const std::function<void(const BackupApp&)>& after, RestoreResult& result) {
     const auto fail = [&](std::wstring error) { result.failed.push_back({app.name, std::move(error)}); };
 
@@ -893,56 +1101,71 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
         }
     }
 
-    std::vector<std::wstring> names;
+    const auto leaveOut = [&](const std::wstring& app, const fs::path& folder, const wchar_t* why) {
+        std::error_code ignored;
+        fs::remove_all(Long(folder), ignored);
+        result.failed.push_back({app, why});
+    };
+    const auto giveUp = [&](const wchar_t* why) {
+        result.saved.clear();
+        result.error = why;
+        return result;
+    };
+    PlainNames names{{}, RoomIn(archive)};
+    std::map<std::wstring, Contents> contents;
     // Each app is gathered apart and only joins the archive once complete.
     for (const auto& app : apps) {
-        std::error_code ignored;
         const auto folder = partial / std::to_wstring(result.saved.size() + result.failed.size());
         bool found = false;
-        bool copied = CollectApp(app, folder, places, found);
+        const bool copied = CollectApp(app, folder, places, found);
         if (!found && copied) continue;
-        copied = copied && UsePlainNames(folder, names);
-        if (copied && Move(folder, archive / app.name)) {
-            result.saved.push_back(app.name);
-        } else {
-            fs::remove_all(folder, ignored);
-            result.failed.push_back(app.name);
+        Contents own;
+        if (!copied || !AddContents(folder, app.name, own)) {
+            leaveOut(app.name, folder, L"backupCopy");
+            continue;
         }
+        size_t longest = 0;
+        const bool named = UsePlainNames(folder, app.name.size(), names, longest);
+        const auto length = named ? LongestPath(folder, app.name.size()) : std::nullopt;
+        if (!length || *length > names.room || !Move(folder, archive / app.name)) {
+            leaveOut(app.name, folder, L"backupFile");
+            continue;
+        }
+        result.saved.push_back(app.name);
+        contents[app.name] = std::move(own);
     }
 
-    if (result.saved.empty() && !result.failed.empty()) {
-        result.error = L"backupFailed";
-        return result;
-    }
-    if (result.saved.empty() && !anyInstalled) {
-        result.error = L"nothingToBackup";
-        return result;
-    }
-    // A backup without one of the apps must not take the place of one that may have it.
-    if (!result.failed.empty() && FindPath(zip) != RegistryStore::Presence::Missing) {
-        result.saved.clear();
-        result.error = L"backupIncomplete";
-        return result;
+    for (bool made = false; !made;) {
+        if (result.saved.empty() && !result.failed.empty()) return giveUp(L"backupFailed");
+        if (result.saved.empty() && !anyInstalled) return giveUp(L"nothingToBackup");
+        // A backup without one of the apps must not take the place of one that may have it.
+        if (!result.failed.empty() && FindPath(zip) != RegistryStore::Presence::Missing) return giveUp(L"backupIncomplete");
+        Step(places);
+        const auto damaged = MakeArchive(staging, names, contents);
+        if (!damaged) return giveUp(L"backupFailed");
+        made = damaged->empty();
+        // Again without the ones that didn't come out as they went in.
+        const auto before = contents.size();
+        for (const auto saved = result.saved; const auto& app : saved) {
+            if (!damaged->contains(ToLower(app))) continue;
+            leaveOut(app, archive / app, L"backupFile");
+            std::erase(result.saved, app);
+            contents.erase(app);
+        }
+        // What is wrong is not of any of them, and would be there again.
+        if (!made && contents.size() == before) return giveUp(L"backupFailed");
     }
 
-    bool written = true;
-    if (!names.empty()) {
-        std::ofstream list(archive / kFileNames, std::ios::binary);
-        for (size_t i = 0; i < names.size(); ++i) list << i + 1 << "\t" << WideToUtf8(names[i]) << "\n";
-        list.close();
-        written = static_cast<bool>(list);
-    }
     // First next to the final file, so taking its place is a rename.
+    const auto finished = staging.Path() / L"backup.zip";
     auto unfinished = zip;
-    unfinished.replace_extension();
-    unfinished += L".partial-" + staging.Path().filename().wstring() + L".zip";
-    if (!written || !RunTool(L"tar.exe", L"-a -c -f backup.zip -C archive .", staging.Path()) ||
-        !RunTool(L"tar.exe", L"-t -f backup.zip", staging.Path()) ||
-        !MoveFileExW((staging.Path() / L"backup.zip").c_str(), unfinished.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) ||
-        !MoveFileExW(unfinished.c_str(), zip.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        fs::remove(unfinished, error);
-        result.saved.clear();
-        result.error = L"backupFailed";
+    unfinished = FreeName(unfinished.replace_extension() += L".partial", L".zip");
+    const auto hash = Sha256File(finished);
+    const bool copied = !hash.empty() && MoveFileExW(finished.c_str(), Long(unfinished).c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
+    if (!copied || Sha256File(Long(unfinished)) != hash ||
+        !MoveFileExW(Long(unfinished).c_str(), Long(zip).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (copied) fs::remove(Long(unfinished), error);
+        return giveUp(L"backupFailed");
     }
     return result;
 }
@@ -950,12 +1173,12 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
 BackupContents InspectBackup(const fs::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places) {
     BackupContents contents;
     const Staging staging(places.staging);
-    fs::path archive;
-    if (!OpenArchive(zip, staging, archive)) {
+    Archive archive;
+    if (!OpenBackup(zip, staging, archive)) {
         contents.error = L"notABackup";
         return contents;
     }
-    contents.installed = ReadInstalledList(archive / kInstalledList);
+    contents.installed = ReadInstalledList(archive.folder / kInstalledList);
     for (const auto& app : apps) {
         std::vector<RestoreStep> steps;
         // One that is not acceptable is listed too: restoring it says so.
@@ -967,7 +1190,7 @@ BackupContents InspectBackup(const fs::path& zip, const std::vector<BackupApp>& 
     }
     // The marker is written when the backup is made, and the archive keeps its date.
     WIN32_FILE_ATTRIBUTE_DATA marker{};
-    if (GetFileAttributesExW((archive / kMarker).c_str(), GetFileExInfoStandard, &marker)) {
+    if (GetFileAttributesExW((archive.folder / kMarker).c_str(), GetFileExInfoStandard, &marker)) {
         const ULARGE_INTEGER time{{marker.ftLastWriteTime.dwLowDateTime, marker.ftLastWriteTime.dwHighDateTime}};
         contents.madeAt = static_cast<long long>(time.QuadPart / 10000) - 11644473600000LL;
     }
@@ -1001,12 +1224,12 @@ RestoreResult RestoreSettings(const fs::path& zip, const std::vector<BackupApp>&
                               const std::function<std::wstring(const BackupApp&)>& before, const std::function<void(const BackupApp&)>& after) {
     RestoreResult result;
     const Staging staging(places.staging);
-    fs::path archive;
-    if (!OpenArchive(zip, staging, archive)) {
+    Archive archive;
+    if (!OpenBackup(zip, staging, archive)) {
         result.error = L"notABackup";
         return result;
     }
-    result.installed = ReadInstalledList(archive / kInstalledList);
+    result.installed = ReadInstalledList(archive.folder / kInstalledList);
     result.interrupted = RecoverRestores(places);
     for (const auto& app : apps) RestoreApp(app, archive, places, before, after, result);
     if (result.restored.empty() && result.failed.empty() && result.installed.empty()) result.error = L"nothingRestored";

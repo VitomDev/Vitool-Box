@@ -46,7 +46,8 @@ struct BackupPlaces {
     RegistryStore* registry = nullptr;
     // Whether the app is running: a restore cut off is not put back under it.
     std::function<bool(const std::wstring& appId)> isOpen;
-    // For the tests: called after each change made to an app or its journal.
+    // For the tests: called after each change made to an app or its journal,
+    // and before a backup is made of what was gathered.
     std::function<void()> onStep;
 };
 BackupPlaces UserPlaces();
@@ -60,7 +61,7 @@ struct AppProblem {
 struct BackupResult {
     std::wstring error;               // empty on success, otherwise an error key for the UI
     std::vector<std::wstring> saved;
-    std::vector<std::wstring> failed; // apps with settings that could not be copied
+    std::vector<AppProblem> failed;   // apps with settings that could not be saved
 };
 
 struct BackupContents {
@@ -101,7 +102,9 @@ std::vector<BackupApp> ParseBackupSpec(std::wstring_view spec);
 bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key);
 
 // installed: the AppIds of the apps installed now, kept in the archive so a
-// restore on another PC can install them too.
+// restore on another PC can install them too. The file is only good, and only
+// takes the place of an older one, once it has been opened again and everything
+// in it is as it was.
 BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed,
                             const std::filesystem::path& zip, const BackupPlaces& places);
 

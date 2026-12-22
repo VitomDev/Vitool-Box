@@ -81,6 +81,13 @@ std::string Lines(const std::vector<std::filesystem::path>& paths) {
     return result;
 }
 
+// One per line: "app\terror".
+std::string Lines(const std::vector<AppProblem>& problems) {
+    std::string result;
+    for (const auto& problem : problems) result += WideToUtf8(problem.app + L"\t" + problem.error + L"\n");
+    return result;
+}
+
 // The fields of a message about restores that were cut off.
 std::string InterruptedJson(const InterruptedRestores& found) {
     return R"("cutUndone":)" + JsonQuote(JoinUtf8(found.undone)) + R"(,"cutFinished":)" + JsonQuote(Lines(found.finished)) + R"(,"cutPending":)" +
@@ -854,7 +861,7 @@ void HubWindow::StartBackup(const std::string& spec, const std::string& installe
         }
         const auto result = BackupSettings(ParseBackupSpec(Utf8ToWide(spec)), installed, zip, UserPlaces());
         const auto json = R"({"type":"backupDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
-                          JsonQuote(JoinUtf8(result.saved)) + R"(,"failed":)" + JsonQuote(JoinUtf8(result.failed)) + "}";
+                          JsonQuote(JoinUtf8(result.saved)) + R"(,"failed":)" + JsonQuote(Lines(result.failed)) + "}";
         RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
     }).detach();
 }
@@ -906,11 +913,8 @@ void HubWindow::StartRestore(const std::string& spec) {
                 const auto program = installed->location / app.exe;
                 ShellExecuteW(nullptr, L"open", program.c_str(), nullptr, installed->location.c_str(), SW_SHOWNORMAL);
             });
-        // One per line: "app\terror" and the folders with the previous data.
-        std::string failed;
-        for (const auto& problem : result.failed) failed += WideToUtf8(problem.app + L"\t" + problem.error + L"\n");
         const auto json = R"({"type":"restoreDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
-                          JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(failed) + R"(,"kept":)" +
+                          JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(Lines(result.failed)) + R"(,"kept":)" +
                           JsonQuote(Lines(result.kept)) + R"(,"aside":)" + JsonQuote(Lines(result.aside)) + "," +
                           InterruptedJson(result.interrupted) + R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}";
         RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
