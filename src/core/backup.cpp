@@ -11,6 +11,8 @@
 
 #include "core/packages.h"
 #include "core/paths.h"
+#include "core/processes.h"
+#include "core/restore_journal.h"
 #include "core/text.h"
 
 namespace vitool {
@@ -244,10 +246,6 @@ struct RestoreStep {
     Entry entry;
     fs::path source;            // in the archive
     fs::path target;            // the folder it replaces (empty for a registry key)
-    fs::path fresh;             // the copy of source, next to target, ready to take its place
-    fs::path previous;          // what was there before: the folder, moved aside, or the exported key
-    bool hadPrevious = false;
-    bool changed = false;       // from here on, a failure has to be undone
 };
 
 // What the archive has of an app. False if a part of it is not acceptable.
@@ -273,119 +271,355 @@ bool FindSteps(const BackupApp& app, const fs::path& archive, const BackupPlaces
     return true;
 }
 
+constexpr wchar_t kFresh[] = L".vitool-restoring";
+constexpr wchar_t kBeforeRestore[] = L" (before restore ";
+
+fs::path FreeName(const fs::path& name, const std::wstring& ending) {
+    for (int number = 1;; ++number) {
+        fs::path candidate = name;
+        candidate += (number > 1 ? L" " + std::to_wstring(number) : std::wstring()) + ending;
+        if (number == 1000 || FindPath(candidate) == RegistryStore::Presence::Missing) return candidate;
+    }
+}
+
 // "Name (before restore 2026-12-22 18.30.45)", next to the original.
-fs::path PreviousName(const fs::path& original, const wchar_t* extension) {
+fs::path DatedName(const fs::path& original, const wchar_t* label, const std::wstring& extension) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
     wchar_t stamp[64];
-    swprintf_s(stamp, L" (before restore %04u-%02u-%02u %02u.%02u.%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
-    for (int number = 1;; ++number) {
-        fs::path name = original;
-        name += stamp + (number > 1 ? L" " + std::to_wstring(number) : std::wstring()) + L")" + extension;
-        if (number == 1000 || FindPath(name) == RegistryStore::Presence::Missing) return name;
-    }
+    swprintf_s(stamp, L"%04u-%02u-%02u %02u.%02u.%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    fs::path name = original;
+    name += label + std::wstring(stamp);
+    return FreeName(name, L")" + extension);
 }
 
-bool Apply(RestoreStep& step, const BackupPlaces& places) {
-    const bool registry = step.entry.place == Place::Registry;
-    const auto presence = registry ? places.registry->Find(step.entry.name) : FindPath(step.target);
-    if (presence == RegistryStore::Presence::Unknown) return false;
-    if (registry) {
-        if (presence == RegistryStore::Presence::Present) {
-            const auto file = PreviousName(places.local / step.entry.name, L".reg");
-            if (!places.registry->Export(step.entry.name, file)) {
-                std::error_code ignored;
-                fs::remove(file, ignored);
-                return false;
-            }
-            step.previous = file;
-            step.hadPrevious = true;
+fs::path InterruptedName(const fs::path& original, const std::wstring& extension) {
+    return DatedName(original, L" (interrupted restore ", extension);
+}
+
+void Step(const BackupPlaces& places) {
+    if (places.onStep) places.onStep();
+}
+
+bool SameFile(const fs::path& a, const fs::path& b) {
+    std::ifstream first(a, std::ios::binary), second(b, std::ios::binary);
+    if (!first || !second) return false;
+    using Bytes = std::istreambuf_iterator<char>;
+    return std::equal(Bytes(first), Bytes(), Bytes(second), Bytes());
+}
+
+// Whether a folder has files written after a moment. A copy keeps the dates of
+// the files, so in one that was just restored those are the app's. What can't
+// be read counts as written.
+bool ChangedSince(const fs::path& folder, unsigned long long time) {
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        if (it->is_directory(error)) continue;
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(it->path().c_str(), GetFileExInfoStandard, &data)) return true;
+        if (ULARGE_INTEGER{{data.ftLastWriteTime.dwLowDateTime, data.ftLastWriteTime.dwHighDateTime}}.QuadPart > time) return true;
+    }
+    return static_cast<bool>(error);
+}
+
+using Presence = RegistryStore::Presence;
+
+bool Apply(const RestoreStep& step, RestoreJournal& journal, size_t index, const BackupPlaces& places) {
+    const auto& plan = journal.steps[index];
+    const bool registry = !plan.key.empty();
+    const auto presence = registry ? places.registry->Find(plan.key) : FindPath(plan.target);
+    if (presence == Presence::Unknown) return false;
+    if (presence == Presence::Missing) {
+        if (!journal.HadNone(index)) return false;
+        Step(places);
+    } else if (registry) {
+        if (!places.registry->Export(plan.key, plan.previous)) {
+            std::error_code ignored;
+            fs::remove(plan.previous, ignored);
+            return false;
         }
-        step.changed = true;
-        return places.registry->Remove(step.entry.name) && places.registry->Import(step.source);
-    }
-    if (presence == RegistryStore::Presence::Present) {
-        const auto aside = PreviousName(step.target, L"");
+        Step(places);
+        if (!journal.Exported(index)) return false;
+        Step(places);
+    } else {
         // Fails, with nothing touched, while any file inside is open.
-        if (!Move(step.target, aside)) return false;
-        step.previous = aside;
-        step.hadPrevious = true;
+        if (!Move(plan.target, plan.previous)) return false;
+        Step(places);
     }
-    step.changed = true;
-    return Move(step.fresh, step.target);
-}
-
-// Puts back what was there before. False leaves it in step.previous.
-bool Undo(const RestoreStep& step, const BackupPlaces& places) {
-    std::error_code ignored;
-    if (step.entry.place == Place::Registry) {
-        const bool removed = places.registry->Remove(step.entry.name);
-        if (!step.hadPrevious) return removed;
-        if (!places.registry->Import(step.previous)) return false;
-        fs::remove(step.previous, ignored);
+    if (!registry) {
+        if (!Move(plan.fresh, plan.target)) return false;
+        Step(places);
         return true;
     }
-    if (FindPath(step.target) != RegistryStore::Presence::Missing && !Move(step.target, step.fresh)) return false;
-    return !step.hadPrevious || Move(step.previous, step.target);
+    if (!places.registry->Remove(plan.key)) return false;
+    Step(places);
+    if (!places.registry->Import(step.source)) return false;
+    Step(places);
+    return true;
 }
 
-void RestoreApp(const BackupApp& app, const fs::path& archive, const BackupPlaces& places, const std::function<bool(const BackupApp&)>& before,
-                const std::function<void(const BackupApp&)>& after, RestoreResult& result) {
-    std::vector<RestoreStep> steps;
-    const auto discardCopies = [&] {
-        std::error_code ignored;
-        for (const auto& step : steps) {
-            if (!step.fresh.empty()) fs::remove_all(step.fresh, ignored);
-        }
-    };
-    const auto fail = [&](std::wstring error) {
-        discardCopies();
-        result.failed.push_back({app.name, std::move(error)});
-    };
+// Moves what a restore, or an app that opened meanwhile, left in the place of
+// a folder. The copy of the backup goes back to its name, to be deleted.
+bool ClearTarget(const JournalStep& step, unsigned long long time, std::vector<fs::path>& aside) {
+    if (FindPath(step.target) == Presence::Missing) return true;
+    if (FindPath(step.fresh) == Presence::Missing && !ChangedSince(step.target, time)) return Move(step.target, step.fresh);
+    const auto name = InterruptedName(step.target, L"");
+    if (!Move(step.target, name)) return false;
+    aside.push_back(name);
+    return true;
+}
 
+// Exports the key to a file of its own, unless it is as it was, and removes it.
+bool ClearKey(const JournalStep& step, const BackupPlaces& places, std::vector<fs::path>& aside, bool& same) {
+    const auto presence = places.registry->Find(step.key);
+    if (presence == Presence::Missing) return true;
+    if (presence == Presence::Unknown) return false;
+    const auto file = InterruptedName(places.local / step.key, L".reg");
+    std::error_code ignored;
+    if (!places.registry->Export(step.key, file)) {
+        fs::remove(file, ignored);
+        return false;
+    }
+    same = step.exported && SameFile(file, step.previous);
+    if (same) {
+        fs::remove(file, ignored);
+        return true;
+    }
+    aside.push_back(file);
+    return places.registry->Remove(step.key);
+}
+
+// Puts one thing back as it was before the restore. Works from what is on the
+// disk, so it can be done again after stopping anywhere.
+bool PutBack(RestoreJournal& journal, size_t index, const BackupPlaces& places, std::vector<fs::path>& aside) {
+    const auto& step = journal.steps[index];
+    std::error_code ignored;
+    if (step.undone) return true;
+    if (!step.key.empty()) {
+        if (!step.exported && !step.hadNone) {
+            fs::remove(step.previous, ignored);   // the key was only being exported
+            return true;
+        }
+        bool same = false;
+        if (!ClearKey(step, places, aside, same)) return false;
+        Step(places);
+        if (step.exported && !same && !places.registry->Import(step.previous)) return false;
+        Step(places);
+    } else if (FindPath(step.previous) != Presence::Missing) {
+        if (!ClearTarget(step, journal.time, aside)) return false;
+        Step(places);
+        if (!Move(step.previous, step.target)) return false;
+        Step(places);
+    } else if (step.hadNone && FindPath(step.fresh) == Presence::Missing) {
+        if (!ClearTarget(step, journal.time, aside)) return false;
+        Step(places);
+    } else {
+        return true;   // not touched
+    }
+    // If it can't be written, doing it again changes nothing.
+    if (journal.Undone(index) && step.exported) fs::remove(step.previous, ignored);
+    Step(places);
+    return true;
+}
+
+// Every step is tried, the last one first. False if something is not back.
+bool PutAllBack(RestoreJournal& journal, const BackupPlaces& places, std::vector<fs::path>& aside) {
+    bool all = true;
+    for (size_t index = journal.steps.size(); index-- > 0;) all = PutBack(journal, index, places, aside) && all;
+    return all;
+}
+
+// The copies of the backup, which were never in use.
+bool DeleteCopies(const RestoreJournal& journal) {
+    bool deleted = true;
+    std::error_code ignored;
+    for (const auto& step : journal.steps) {
+        if (step.fresh.empty()) continue;
+        fs::remove_all(step.fresh, ignored);
+        deleted = FindPath(step.fresh) == Presence::Missing && deleted;
+    }
+    return deleted;
+}
+
+// The data from before the restore that is not in its place.
+std::vector<fs::path> PreviousData(const RestoreJournal& journal) {
+    std::vector<fs::path> paths;
+    for (const auto& step : journal.steps) {
+        if (!step.undone && FindPath(step.previous) != Presence::Missing) paths.push_back(step.previous);
+    }
+    return paths;
+}
+
+fs::path JournalOf(const std::wstring& app, const BackupPlaces& places) {
+    return places.journals / (app + L".txt");
+}
+
+std::wstring NotUndone(const RestoreJournal& journal) {
+    // One path per "|", which no path can have.
+    std::wstring error = L"restoreNotUndone";
+    for (const auto& path : PreviousData(journal)) error += L"|" + path.wstring();
+    return error;
+}
+
+void RestoreApp(const BackupApp& app, const fs::path& archive, const BackupPlaces& places, const std::function<std::wstring(const BackupApp&)>& before,
+                const std::function<void(const BackupApp&)>& after, RestoreResult& result) {
+    const auto fail = [&](std::wstring error) { result.failed.push_back({app.name, std::move(error)}); };
+
+    std::vector<RestoreStep> steps;
     if (!FindSteps(app, archive, places, steps)) return fail(L"restoreInvalid");
     if (steps.empty()) return;
 
+    // Its last restore is still halfway: another one would mix them up.
+    if (const auto old = RestoreJournal::Open(JournalOf(app.name, places)); old && !old->settled && !old->done) return fail(NotUndone(*old));
+
+    RestoreJournal journal;
+    journal.appId = app.appId;
+    for (const auto& step : steps) {
+        if (step.entry.place == Place::Registry) {
+            journal.steps.push_back({{}, {}, DatedName(places.local / step.entry.name, kBeforeRestore, L".reg"), step.entry.name});
+        } else {
+            auto fresh = step.target;
+            journal.steps.push_back({step.target, FreeName(fresh += kFresh, L""), DatedName(step.target, kBeforeRestore, L""), {}});
+        }
+    }
+    if (!journal.Create(JournalOf(app.name, places))) return fail(L"restoreFailed");
+    Step(places);
+    const auto giveUp = [&](std::wstring error) {
+        // Kept if a copy can't be deleted yet, to do it another time.
+        if (DeleteCopies(journal)) journal.Delete();
+        fail(std::move(error));
+    };
+
     // The slow part, and the one a full disk stops, comes before anything is
     // touched. What is left are renames and the registry.
-    for (auto& step : steps) {
-        if (step.target.empty()) continue;
-        step.fresh = step.target;
-        step.fresh += L".vitool-restoring";
-        std::error_code ignored;
-        fs::remove_all(step.fresh, ignored);   // left by a restore that was cut off
-        if (FindPath(step.fresh) != RegistryStore::Presence::Missing || !CopyFolder(step.source, step.fresh)) return fail(L"restoreFailed");
+    for (size_t index = 0; index < steps.size(); ++index) {
+        if (steps[index].target.empty()) continue;
+        if (!CopyFolder(steps[index].source, journal.steps[index].fresh)) return giveUp(L"restoreFailed");
+        Step(places);
     }
 
-    if (before && !before(app)) return fail(L"closeFailed");
-    const bool done = std::all_of(steps.begin(), steps.end(), [&](RestoreStep& step) { return Apply(step, places); });
-    if (done) {
+    if (before) {
+        if (auto error = before(app); !error.empty()) return giveUp(std::move(error));
+    }
+    bool restored = journal.Begin();
+    Step(places);
+    for (size_t index = 0; restored && index < steps.size(); ++index) restored = Apply(steps[index], journal, index, places);
+
+    if (restored) {
+        journal.Done();
+        Step(places);
         // The previous data stays for the user to delete. An exported key is
         // only worth keeping as part of it.
-        const bool data = std::any_of(steps.begin(), steps.end(), [](const RestoreStep& step) { return !step.target.empty() && step.hadPrevious; });
-        for (const auto& step : steps) {
+        const auto previous = PreviousData(journal);
+        const bool data = std::any_of(journal.steps.begin(), journal.steps.end(), [](const JournalStep& step) {
+            return !step.target.empty() && FindPath(step.previous) != Presence::Missing;
+        });
+        for (const auto& path : previous) {
             std::error_code ignored;
-            if (!step.hadPrevious) continue;
-            if (data) result.kept.push_back(step.previous);
-            else fs::remove(step.previous, ignored);
+            if (data) result.kept.push_back(path);
+            else fs::remove(path, ignored);
         }
         result.restored.push_back(app.name);
-        discardCopies();
+        journal.Delete();
+    } else if (PutAllBack(journal, places, result.aside)) {
+        giveUp(L"restoreFailed");
     } else {
-        std::wstring error = L"restoreFailed";
-        for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
-            if (step->changed && !Undo(*step, places) && step->hadPrevious) error = L"restoreNotUndone|" + step->previous.wstring();
-        }
-        fail(std::move(error));
+        // The journal stays: the next start tries again.
+        DeleteCopies(journal);
+        fail(NotUndone(journal));
     }
     if (after) after(app);
+}
+
+void RecoverRestore(const std::wstring& app, RestoreJournal& journal, const BackupPlaces& places, InterruptedRestores& result) {
+    const auto tell = [&](std::vector<fs::path>& list) {
+        const auto previous = PreviousData(journal);
+        list.insert(list.end(), previous.begin(), previous.end());
+        // Nothing left to say once the user has moved or deleted them.
+        if (previous.empty()) journal.Delete();
+    };
+    if (journal.done) return tell(result.finished);
+    if (journal.settled) return tell(result.pending);
+    if (journal.begun) {
+        if (places.isOpen && places.isOpen(journal.appId)) {
+            const auto previous = PreviousData(journal);
+            result.pending.insert(result.pending.end(), previous.begin(), previous.end());
+            return;
+        }
+        // The app has been used since with the data of the backup: only the
+        // user knows which of the two is worth more. A key that is missing
+        // can go back anyway.
+        const bool used = std::any_of(journal.steps.begin(), journal.steps.end(), [&](const JournalStep& step) {
+            return !step.target.empty() && !step.undone && FindPath(step.target) != Presence::Missing &&
+                   (step.hadNone || FindPath(step.previous) != Presence::Missing) && ChangedSince(step.target, journal.time);
+        });
+        if (used) {
+            for (size_t index = 0; index < journal.steps.size(); ++index) {
+                const auto& step = journal.steps[index];
+                if (step.exported && !step.undone && places.registry->Find(step.key) == Presence::Missing) PutBack(journal, index, places, result.aside);
+            }
+            DeleteCopies(journal);
+            journal.Settled();
+            return tell(result.pending);
+        }
+        const bool touched = !PreviousData(journal).empty() ||
+                             std::any_of(journal.steps.begin(), journal.steps.end(), [](const JournalStep& step) { return step.hadNone; });
+        if (!PutAllBack(journal, places, result.aside)) {
+            const auto previous = PreviousData(journal);
+            result.pending.insert(result.pending.end(), previous.begin(), previous.end());
+            DeleteCopies(journal);
+            return;
+        }
+        if (touched) result.undone.push_back(app);
+    }
+    if (DeleteCopies(journal)) journal.Delete();
+}
+
+// The same without a journal (it was lost, or it is of another program): goes
+// by the names.
+void RecoverByName(const fs::path& root, const std::vector<fs::path>& known, InterruptedRestores& result) {
+    std::vector<fs::path> folders;
+    std::error_code error;
+    for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+        std::error_code ignored;
+        if (it->is_directory(ignored)) folders.push_back(it->path());
+    }
+    const auto isKnown = [&](const fs::path& path) { return std::find(known.begin(), known.end(), path) != known.end(); };
+    std::vector<std::wstring> originals;
+    for (const auto& folder : folders) {
+        const auto name = folder.filename().wstring();
+        const auto at = name.rfind(kBeforeRestore);
+        if (at == std::wstring::npos || at == 0 || name.back() != L')' || isKnown(folder)) continue;
+        const auto original = name.substr(0, at);
+        if (FindPath(root / original) == Presence::Missing && std::find(originals.begin(), originals.end(), original) == originals.end()) originals.push_back(original);
+    }
+    for (const auto& original : originals) {
+        std::vector<fs::path> previous;
+        for (const auto& folder : folders) {
+            if (StartsWith(folder.filename().wstring(), original + kBeforeRestore)) previous.push_back(folder);
+        }
+        // Without the copy that was going to take its place, the user or an
+        // uninstaller may have deleted the folder on purpose.
+        const bool cutOff = FindPath(root / (original + kFresh)) != Presence::Missing;
+        if (cutOff && previous.size() == 1 && Move(previous[0], root / original)) result.undone.push_back(original);
+        else result.pending.insert(result.pending.end(), previous.begin(), previous.end());
+    }
+    for (const auto& folder : folders) {
+        const auto name = folder.filename().wstring();
+        if (name.find(kFresh) != std::wstring::npos && !isKnown(folder)) result.leftovers.push_back(folder);
+    }
 }
 
 }  // namespace
 
 BackupPlaces UserPlaces() {
     static WindowsRegistry registry;
-    return {KnownFolder(FOLDERID_RoamingAppData), KnownFolder(FOLDERID_LocalAppData), DataDir() / L"backup-staging", &registry};
+    return {KnownFolder(FOLDERID_RoamingAppData), KnownFolder(FOLDERID_LocalAppData), DataDir() / L"backup-staging", DataDir() / L"restores", &registry,
+            [](const std::wstring& appId) {
+                const auto installed = FindInstalled(appId);
+                return installed && IsRunningFrom(installed->location);
+            },
+            nullptr};
 }
 
 bool IsValidSettingsEntry(std::wstring_view entry) {
@@ -654,8 +888,31 @@ BackupContents InspectBackup(const fs::path& zip, const std::vector<BackupApp>& 
     return contents;
 }
 
+InterruptedRestores RecoverRestores(const BackupPlaces& places) {
+    InterruptedRestores result;
+    std::vector<fs::path> files;
+    std::error_code error;
+    for (fs::directory_iterator it(places.journals, error), end; !error && it != end; it.increment(error)) {
+        if (it->path().extension() == L".txt") files.push_back(it->path());
+    }
+    std::vector<fs::path> known;
+    for (const auto& file : files) {
+        auto journal = RestoreJournal::Open(file);
+        if (!journal) continue;
+        for (const auto& step : journal->steps) {
+            known.push_back(step.fresh);
+            known.push_back(step.previous);
+        }
+        RecoverRestore(file.stem().wstring(), *journal, places, result);
+    }
+    for (const auto& root : {places.roaming, places.local}) {
+        if (!root.empty()) RecoverByName(root, known, result);
+    }
+    return result;
+}
+
 RestoreResult RestoreSettings(const fs::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places,
-                              const std::function<bool(const BackupApp&)>& before, const std::function<void(const BackupApp&)>& after) {
+                              const std::function<std::wstring(const BackupApp&)>& before, const std::function<void(const BackupApp&)>& after) {
     RestoreResult result;
     const Staging staging(places.staging);
     if (!OpenArchive(zip, staging)) {
@@ -663,6 +920,7 @@ RestoreResult RestoreSettings(const fs::path& zip, const std::vector<BackupApp>&
         return result;
     }
     result.installed = ReadInstalledList(staging.Path() / kInstalledList);
+    result.interrupted = RecoverRestores(places);
     for (const auto& app : apps) RestoreApp(app, staging.Path(), places, before, after, result);
     if (result.restored.empty() && result.failed.empty() && result.installed.empty()) result.error = L"nothingRestored";
     return result;

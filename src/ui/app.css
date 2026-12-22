@@ -598,7 +598,7 @@ main::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(-
 }
 .dialog::before { content: ""; position: absolute; inset: 0 0 auto; height: 3px; background: var(--gradient); }
 .dialog h2 { margin: 0 0 8px; font-size: 19px; font-weight: 650; letter-spacing: -.01em; }
-.dialog p { margin: 0 0 20px; color: var(--text-muted); white-space: pre-line; }
+.dialog p { margin: 0 0 20px; color: var(--text-muted); white-space: pre-line; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
 .dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog.wide { width: min(560px, calc(100vw - 32px)); }
 .dialog-notes { max-height: min(50vh, 420px); overflow: auto; margin: 0 0 20px; padding-right: 6px; font-size: 13px; }

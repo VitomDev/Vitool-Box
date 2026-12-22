@@ -75,6 +75,18 @@ std::string JoinUtf8(const std::vector<std::wstring>& items) {
     return result;
 }
 
+std::string Lines(const std::vector<std::filesystem::path>& paths) {
+    std::string result;
+    for (const auto& path : paths) result += WideToUtf8(path.wstring()) + "\n";
+    return result;
+}
+
+// The fields of a message about restores that were cut off.
+std::string InterruptedJson(const InterruptedRestores& found) {
+    return R"("cutUndone":)" + JsonQuote(JoinUtf8(found.undone)) + R"(,"cutFinished":)" + JsonQuote(Lines(found.finished)) + R"(,"cutPending":)" +
+           JsonQuote(Lines(found.pending)) + R"(,"cutAside":)" + JsonQuote(Lines(found.aside)) + R"(,"cutLeftovers":)" + JsonQuote(Lines(found.leftovers));
+}
+
 // The app icon with a dot in the corner: updates are waiting.
 HICON MakeBadgeIcon(HICON base) {
     const int size = GetSystemMetrics(SM_CXSMICON);
@@ -228,6 +240,7 @@ bool HubWindow::Create(HINSTANCE instance, bool hidden, HANDLE instanceMutex, st
     SetTrayVisible(keepInTray_ || groupIcons_);
     if (groupIcons_) trayGroup_.Start(instance, darkMode_);
     CreateWebView();
+    RecoverInterruptedRestores();
     return true;
 }
 
@@ -334,11 +347,17 @@ LRESULT HubWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             Quit();
             return 0;
         case WM_QUERYENDSESSION:
-            return TRUE;
+            return !restoring_;
         case WM_ENDSESSION:
             // Windows is shutting down, or an installer asked Vitool Box to
             // close (Restart Manager): quit even when kept in the tray.
-            if (wParam) DestroyWindow(window_);
+            if (!wParam) return 0;
+            // Asked not to, but the user went on: use the seconds there are.
+            for (int attempt = 0; restoring_ && attempt < 80; ++attempt) {
+                Sleep(50);
+                tasks_->Run();
+            }
+            DestroyWindow(window_);
             return 0;
         case WM_DESTROY:
             trayGroup_.Stop();
@@ -482,6 +501,7 @@ void HubWindow::CloseWebView() {
     if (controller_) controller_->Close();
     controller_.Reset();
     webView_.Reset();
+    pageReady_ = false;
 }
 
 // WebView2 restarts its GPU and helper processes by itself. Without the
@@ -493,6 +513,7 @@ void HubWindow::OnWebViewFailed(COREWEBVIEW2_PROCESS_FAILED_KIND kind) {
     const ULONGLONG now = GetTickCount64();
     webViewFailures_ = now - lastWebViewFailure_ < 60 * 1000 ? webViewFailures_ + 1 : 1;
     lastWebViewFailure_ = now;
+    pageReady_ = false;
     if (webViewFailures_ > kMaxWebViewFailures) {
         // It keeps failing: leave it until the window is shown again.
         CloseWebView();
@@ -525,7 +546,10 @@ void HubWindow::OnWebMessage(const std::string& json) {
     if (type == "hello") {
         Post(R"({"type":"hello","version":)" + JsonQuote(VITOOL_VERSION_STRING) + R"(,"startup":)" + JsonQuote(keepInTray_ ? "1" : "0") +
              R"(,"hidden":)" + JsonQuote(startedHidden_ ? "1" : "0") + R"(,"group":)" + JsonQuote(groupIcons_ ? "1" : "0") +
-             R"(,"updateError":)" + JsonQuote(updateError_) + "}");
+             R"(,"restoring":)" + JsonQuote(restoring_ ? "1" : "0") + R"(,"updateError":)" + JsonQuote(updateError_) + "}");
+        pageReady_ = true;
+        for (const auto& waiting : waitingForPage_) Post(waiting);
+        waitingForPage_.clear();
         // Only for this page: one loaded again after a failure doesn't get them.
         updateError_.clear();
         startedHidden_ = false;
@@ -533,7 +557,9 @@ void HubWindow::OnWebMessage(const std::string& json) {
         // Windows Security, on the Smart App Control page.
         ShellExecuteW(window_, L"open", L"windowsdefender://smartapp", nullptr, nullptr, SW_SHOWNORMAL);
     } else if (type == "strings") {
-        for (const char* key : {"closeBusy", "trayOpen", "trayCheck", "trayQuit", "trayTip", "groupHint"}) strings_[key] = Utf8ToWide(Field(*message, key));
+        for (const char* key : {"closeBusy", "restoring", "trayOpen", "trayCheck", "trayQuit", "trayTip", "groupHint"}) {
+            strings_[key] = Utf8ToWide(Field(*message, key));
+        }
         trayGroup_.SetTexts(strings_["trayOpen"], strings_["groupHint"]);
         UpdateTrayIcon();
     } else if (type == "startup") {
@@ -768,6 +794,31 @@ std::string HubWindow::WhyNoBackup() const {
     return runningOperations_ > 0 ? "busyApps" : "";
 }
 
+// While apps are being restored Windows is asked not to shut down, and shows
+// the user why. If they do it anyway, the next start puts things back.
+void HubWindow::SetRestoring(bool restoring) {
+    restoring_ = restoring;
+    if (restoring) ShutdownBlockReasonCreate(window_, RestoringText().c_str());
+    else ShutdownBlockReasonDestroy(window_);
+}
+
+std::wstring HubWindow::RestoringText() {
+    const auto& text = strings_["restoring"];
+    return text.empty() ? std::wstring(L"Vitool Box is restoring the data of your apps. Wait until it finishes.") : text;
+}
+
+// Puts back what a restore that was cut off left halfway.
+void HubWindow::RecoverInterruptedRestores() {
+    backupRunning_ = true;
+    ++runningOperations_;
+    SetRestoring(true);
+    std::thread([this, window = window_, tasks = tasks_] {
+        const auto found = RecoverRestores(UserPlaces());
+        const auto json = R"({"type":"restoreInterrupted",)" + InterruptedJson(found) + "}";
+        RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
+    }).detach();
+}
+
 void HubWindow::StartBackup(const std::string& spec, const std::string& installedIds) {
     if (const auto error = WhyNoBackup(); !error.empty()) {
         Post(R"({"type":"backupDone","error":)" + JsonQuote(error) + "}");
@@ -832,15 +883,16 @@ void HubWindow::StartRestore(const std::string& spec) {
     }
     backupRunning_ = true;
     ++runningOperations_;
+    SetRestoring(true);
     std::thread([this, window = window_, tasks = tasks_, spec, zip = std::move(restoreZip_)] {
         // An open app would write its old settings back when it quits: close it
         // first and start it again afterwards. One that stays open is left alone.
         bool reopen = false;
         const auto result = RestoreSettings(zip, ParseBackupSpec(Utf8ToWide(spec)), UserPlaces(),
-            [&](const BackupApp& app) {
+            [&](const BackupApp& app) -> std::wstring {
                 const auto installed = FindInstalled(app.appId);
                 reopen = installed && IsRunningFrom(installed->location);
-                return !reopen || CloseProgramsIn(installed->location) == CloseResult::Closed;
+                return reopen ? CloseApp(*installed) : std::wstring();
             },
             [&](const BackupApp& app) {
                 const auto installed = FindInstalled(app.appId);
@@ -851,11 +903,10 @@ void HubWindow::StartRestore(const std::string& spec) {
         // One per line: "app\terror" and the folders with the previous data.
         std::string failed;
         for (const auto& problem : result.failed) failed += WideToUtf8(problem.app + L"\t" + problem.error + L"\n");
-        std::string kept;
-        for (const auto& path : result.kept) kept += WideToUtf8(path.wstring() + L"\n");
         const auto json = R"({"type":"restoreDone","error":)" + JsonQuote(WideToUtf8(result.error)) + R"(,"apps":)" +
-                          JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(failed) + R"(,"kept":)" + JsonQuote(kept) +
-                          R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}";
+                          JsonQuote(JoinUtf8(result.restored)) + R"(,"failed":)" + JsonQuote(failed) + R"(,"kept":)" +
+                          JsonQuote(Lines(result.kept)) + R"(,"aside":)" + JsonQuote(Lines(result.aside)) + "," +
+                          InterruptedJson(result.interrupted) + R"(,"installed":)" + JsonQuote(JoinUtf8(result.installed)) + "}";
         RunOnWindow(window, tasks, [this, json] { FinishBackup(json); });
     }).detach();
     restoreZip_.clear();
@@ -864,7 +915,11 @@ void HubWindow::StartRestore(const std::string& spec) {
 void HubWindow::FinishBackup(const std::string& json) {
     --runningOperations_;
     backupRunning_ = false;
-    Post(json);
+    SetRestoring(false);
+    // The page can be loading, for the first time or after a failure: what
+    // happened to the user's data must not be lost.
+    if (pageReady_) Post(json);
+    else waitingForPage_.push_back(json);
 }
 
 void HubWindow::ShowHub() {
@@ -875,6 +930,10 @@ void HubWindow::ShowHub() {
 }
 
 void HubWindow::Quit() {
+    if (restoring_) {
+        MessageBoxW(window_, RestoringText().c_str(), L"Vitool Box", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     // Quitting would cut an installer off halfway.
     if (runningOperations_ > 0) {
         const auto text = strings_["closeBusy"].empty() ? std::wstring(L"An app is still being installed or removed. Close Vitool Box anyway?")

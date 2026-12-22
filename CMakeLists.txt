@@ -21,6 +21,7 @@ add_library(vitoolcore STATIC
     src/core/packages.cpp
     src/core/paths.cpp
     src/core/processes.cpp
+    src/core/restore_journal.cpp
     src/core/startup.cpp
     src/core/text.cpp
     src/core/ui_folder.cpp

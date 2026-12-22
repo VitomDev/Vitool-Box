@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "app/tray_group.h"
 #include "app/update_window.h"
@@ -63,7 +64,10 @@ private:
     void OpenBackup(const std::string& spec);
     void StartRestore(const std::string& spec);
     std::string WhyNoBackup() const;
-    // The end of any of the three: json is what the page gets.
+    void RecoverInterruptedRestores();
+    void SetRestoring(bool restoring);
+    std::wstring RestoringText();
+    // The end of any of these: json is what the page gets.
     void FinishBackup(const std::string& json);
 
     void SetTrayVisible(bool visible);
@@ -89,6 +93,7 @@ private:
     std::shared_ptr<TaskQueue> tasks_ = std::make_shared<TaskQueue>();   // from the worker threads
     int runningOperations_ = 0;
     bool backupRunning_ = false;    // from picking the file until it is done
+    bool restoring_ = false;        // the data of an app is being replaced
     bool selfUpdating_ = false;
     bool installingUpdate_ = false;   // from here on the update can't go back to the page
     std::filesystem::path restoreZip_;   // picked by the user, waiting for their choice of apps
@@ -97,6 +102,8 @@ private:
     HICON badgeIcon_ = nullptr;
     std::map<std::string, std::wstring> strings_;   // tray and dialog texts in the UI language
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> cancels_;
+    bool pageReady_ = false;        // it said hello
+    std::vector<std::string> waitingForPage_;
     bool creatingWebView_ = false;
     int creationFailures_ = 0;
     int webViewFailures_ = 0;        // in a row, within a minute of each other

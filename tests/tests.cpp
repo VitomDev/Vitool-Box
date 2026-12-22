@@ -9,18 +9,21 @@
 #include "core/packages.h"
 #include "core/paths.h"
 #include "core/processes.h"
+#include "core/restore_journal.h"
 #include "core/task_queue.h"
 #include "core/text.h"
 #include "core/ui_folder.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -294,7 +297,10 @@ public:
                                               << "]\r\n\"Value\"=\"" << keys.at(name) << "\"\r\n";
         return true;
     }
+    std::function<void()> onImport;
+
     bool Import(const fs::path& file) override {
+        if (onImport) onImport();
         if (failImport || failFirstImport) {
             failFirstImport = false;
             return false;
@@ -359,7 +365,7 @@ struct AppFolder {
 struct BackupSandbox {
     fs::path root = fs::temp_directory_path() / (L"vitoolbox-backup-test-" + std::to_wstring(GetCurrentProcessId()));
     FakeRegistry registry;
-    BackupPlaces places{root / L"Roaming", root / L"Local", root / L"staging", &registry};
+    BackupPlaces places{root / L"Roaming", root / L"Local", root / L"staging", root / L"journals", &registry, nullptr, nullptr};
     fs::path zip = root / L"backup.zip";
     fs::path vault = places.local / L"Vault";
     fs::path notes = places.roaming / L"Notes";
@@ -420,7 +426,7 @@ TEST(SettingsBackupRoundTrip) {
     box.Write("new");
     WriteFile(box.vault / L"added later.dat", "x");
     int before = 0, after = 0;
-    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return true; }, [&](const BackupApp&) { ++after; });
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return std::wstring(); }, [&](const BackupApp&) { ++after; });
     CHECK(result.error.empty() && result.failed.empty() && result.restored == saved.saved);
     CHECK(before == 3 && after == 3);
     CHECK(box.VaultIs("old") && box.NotesAre("old") && box.registry.keys[L"Meter"] == "old");
@@ -509,12 +515,279 @@ TEST(RestoreRollsBackWhenALaterStepFails) {
     const fs::path file = result.failed[0].error.substr(wcslen(L"restoreNotUndone|"));
     CHECK(ReadFile(file).find("\"new\"") != std::string::npos);
     CHECK(ReadFile(box.vault / L"vault.dat") == "new" && box.Folders() == 3);
+
+    // Once it can be, the next start does it.
+    box.registry.failImport = false;
+    const auto found = RecoverRestores(box.places);
+    CHECK((found.undone == Names{L"Vault-App"}) && found.pending.empty() && box.VaultIs("new") && box.Folders() == 2);
 }
+
+TEST(BothPathsAreGivenWhenNothingCanBePutBack) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    box.apps.resize(1);
+    // The app opens again right after the folders are swapped, and the
+    // registry refuses everything.
+    std::optional<LockedFile> open;
+    box.registry.failImport = true;
+    box.registry.onImport = [&] { if (!open) open.emplace(box.vault / L"vault.dat"); };
+    const auto result = box.Restore();
+    CHECK(result.failed.size() == 1);
+    const auto& error = result.failed[0].error;
+    CHECK(StartsWith(error, L"restoreNotUndone|") && std::count(error.begin(), error.end(), L'|') == 2);
+    const auto second = error.rfind(L'|');
+    const fs::path folder = error.substr(17, second - 17), file = error.substr(second + 1);
+    CHECK(ReadFile(folder / L"vault.dat") == "new" && ReadFile(file).find("\"new\"") != std::string::npos);
+
+    // It is not started over on top of that.
+    box.registry.onImport = nullptr;
+    const auto again = box.Restore();
+    CHECK(again.failed.size() == 1 && StartsWith(again.failed[0].error, L"restoreNotUndone|") && ReadFile(folder / L"vault.dat") == "new");
+    open.reset();
+    box.registry.failImport = false;
+    CHECK(RecoverRestores(box.places).undone.size() == 1 && box.VaultIs("new"));
+}
+
+TEST(AnAppThatOpensDuringItsRestoreLosesNothing) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    box.apps.resize(1);
+    // Between the two renames there is no folder: it makes one of its own.
+    bool opened = false;
+    box.places.onStep = [&] {
+        if (!opened && (opened = !fs::exists(box.vault))) WriteFile(box.vault / L"vault.dat", "just made");
+    };
+    const auto result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreFailed" && box.VaultIs("new"));
+    CHECK(result.aside.size() == 1 && ReadFile(result.aside[0] / L"vault.dat") == "just made");
+    CHECK(box.Folders() == 3 && fs::is_empty(box.places.journals));
+}
+
+// Keeps the keys in a file, so another process finds them.
+class FileRegistry : public FakeRegistry {
+public:
+    explicit FileRegistry(fs::path file) : file_(std::move(file)) {
+        std::ifstream input(file_);
+        std::string name, value;
+        while (input >> name >> value) keys[Utf8ToWide(name)] = value;
+    }
+    bool Import(const fs::path& file) override { return FakeRegistry::Import(file) && Save(); }
+    bool Remove(const std::wstring& name) override { return FakeRegistry::Remove(name) && Save(); }
+    bool Save() {
+        std::ofstream output(file_);
+        for (const auto& [name, value] : keys) output << WideToUtf8(name) << " " << value << "\n";
+        return true;
+    }
+
+private:
+    fs::path file_;
+};
 
 std::wstring OwnPath() {
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     return path;
+}
+
+DWORD RunChild(const std::wstring& arguments) {
+    std::wstring command = L"\"" + OwnPath() + L"\" " + arguments;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) return DWORD(-1);
+    DWORD code = DWORD(-1);
+    if (WaitForSingleObject(process.hProcess, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return code;
+}
+
+constexpr DWORD kKilled = 77;
+
+// Runs in a process of its own: restores the vault, or puts back what a
+// restore left, and ends without warning after some steps.
+int KilledChild(const fs::path& root, const std::wstring& what, int steps) {
+    FileRegistry registry(root / L"registry.txt");
+    BackupPlaces places{root / L"Roaming", root / L"Local", root / L"staging", root / L"journals", &registry, nullptr, nullptr};
+    places.onStep = [&] {
+        if (--steps == 0) TerminateProcess(GetCurrentProcess(), kKilled);
+    };
+    const std::vector<BackupApp> apps{
+        {L"Vault-App", L"{00000000-0000-0000-0000-000000000001}", L"", {L"%LOCALAPPDATA%\\Vault", L"HKCU\\Software\\Vault"}}};
+    if (what == L"recover") {
+        RecoverRestores(places);
+        return 0;
+    }
+    registry.failFirstImport = what == L"undo";
+    RestoreSettings(root / L"backup.zip", apps, places, nullptr, nullptr);
+    return 0;
+}
+
+// A vault with a backup of "old" and "new" in use, and its keys in a file.
+struct KillSandbox : BackupSandbox {
+    KillSandbox() {
+        if (!Backup().error.empty()) throw Failure{"no backup"};
+        Write("new");
+        SaveKeys();
+    }
+    void SaveKeys() {
+        FileRegistry file(root / L"registry.txt");
+        file.keys = registry.keys;
+        file.Save();
+    }
+    DWORD Kill(const wchar_t* what, int steps) {
+        const auto code = RunChild(L"--kill \"" + root.wstring() + L"\" " + what + L" " + std::to_wstring(steps));
+        LoadKeys();
+        return code;
+    }
+    void LoadKeys() { registry.keys = FileRegistry(root / L"registry.txt").keys; }
+    // Somewhere on the disk there is always a whole vault with "new" in it.
+    bool NewDataExists() {
+        for (const auto& entry : fs::directory_iterator(places.local)) {
+            if (ReadFile(entry.path() / L"vault.dat") == "new" && ReadFile(entry.path() / L"sub" / L"extra.dat") == "new") return true;
+        }
+        return false;
+    }
+    bool NewKeyExists() {
+        if (registry.keys[L"Vault"] == "new") return true;
+        for (const auto& entry : fs::directory_iterator(places.local)) {
+            if (entry.path().extension() == L".reg" && ReadFile(entry.path()).find("\"new\"") != std::string::npos) return true;
+        }
+        return false;
+    }
+};
+
+TEST(ARestoreKilledAnywhereIsPutBack) {
+    for (const wchar_t* what : {L"restore", L"undo"}) {
+        int steps = 1;
+        for (;; ++steps) {
+            KillSandbox box;
+            const auto code = box.Kill(what, steps);
+            CHECK(code == 0 || code == kKilled);
+            CHECK(box.NewDataExists() && box.NewKeyExists());
+            const auto found = RecoverRestores(box.places);
+            CHECK(found.pending.empty() && found.leftovers.empty());
+            if (!found.finished.empty() || (code == 0 && *what == L'r')) {
+                CHECK(box.VaultIs("old") && box.NewDataExists());   // it had ended, and the old data is told
+            } else {
+                CHECK(box.VaultIs("new"));
+                CHECK(box.Folders() == 2 + found.aside.size() && fs::is_empty(box.places.journals));
+            }
+            if (code == 0) break;
+        }
+        CHECK(steps > 8);
+        std::cout << "  " << WideToUtf8(what) << ": " << steps - 1 << " kill points\n";
+    }
+}
+
+TEST(PuttingBackCanBeKilledTooAndSaysSo) {
+    // From each place a restore can be killed at, the recovery is killed at
+    // each of its own, and the one after that finishes.
+    int combinations = 0;
+    for (int steps = 1;; ++steps) {
+        for (int recovery = 1;; ++recovery) {
+            KillSandbox box;
+            if (box.Kill(L"restore", steps) == 0) {
+                CHECK(combinations > 20);
+                std::cout << "  " << combinations << " combinations\n";
+                return;
+            }
+            const auto code = box.Kill(L"recover", recovery);
+            CHECK(code == 0 || code == kKilled);
+            CHECK(box.NewDataExists() && box.NewKeyExists());
+            const auto found = RecoverRestores(box.places);
+            CHECK(found.pending.empty() && found.leftovers.empty());
+            CHECK(box.VaultIs(found.finished.empty() ? "new" : "old"));
+            ++combinations;
+            if (code == 0) break;
+        }
+    }
+}
+
+// Kills a restore once the folder is the one of the backup.
+void KillAfterFolder(KillSandbox& box) {
+    for (int steps = 1;; ++steps) {
+        box.Write("new");
+        box.SaveKeys();
+        if (box.Kill(L"restore", steps) != kKilled) throw Failure{"never got there"};
+        if (ReadFile(box.vault / L"vault.dat") == "old") return;
+        RecoverRestores(box.places);
+    }
+}
+
+TEST(DataUsedAfterACutIsNotReplaced) {
+    KillSandbox box;
+    KillAfterFolder(box);
+    Sleep(50);
+    WriteFile(box.vault / L"vault.dat", "used since");
+    auto found = RecoverRestores(box.places);
+    CHECK(found.undone.empty() && found.pending.size() == 1 && ReadFile(found.pending[0] / L"vault.dat") == "new");
+    CHECK(ReadFile(box.vault / L"vault.dat") == "used since");
+    CHECK(RecoverRestores(box.places).pending == found.pending);
+    // The user takes care of it, and nothing more is said.
+    fs::remove_all(found.pending[0]);
+    CHECK(RecoverRestores(box.places).pending.empty() && fs::is_empty(box.places.journals));
+}
+
+TEST(NothingIsPutBackUnderAnOpenApp) {
+    KillSandbox box;
+    KillAfterFolder(box);
+    bool isOpen = true;
+    box.places.isOpen = [&](const std::wstring& appId) { return isOpen && appId == box.apps[0].appId; };
+    const auto found = RecoverRestores(box.places);
+    CHECK(found.undone.empty() && found.pending.size() == 1 && ReadFile(box.vault / L"vault.dat") == "old");
+    isOpen = false;
+    CHECK(RecoverRestores(box.places).undone.size() == 1 && box.VaultIs("new"));
+}
+
+TEST(CutRestoresWithoutAJournalGoByTheirNames) {
+    BackupSandbox box;
+    const auto& local = box.places.local;
+    const auto before = local / L"Vault (before restore 2026-12-20 10.00.00)";
+    // The folder, and only one candidate: back it goes. The copy stays.
+    fs::rename(box.vault, before);
+    WriteFile(local / L"Vault.vitool-restoring" / L"vault.dat", "copy");
+    auto found = RecoverRestores(box.places);
+    CHECK((found.undone == Names{L"Vault"}) && found.pending.empty() && box.VaultIs("old"));
+    CHECK(found.leftovers.size() == 1 && fs::exists(found.leftovers[0]));
+    // Two of them: the user decides.
+    fs::rename(box.vault, before);
+    WriteFile(local / L"Vault (before restore 2026-12-21 10.00.00)" / L"vault.dat", "other");
+    found = RecoverRestores(box.places);
+    CHECK(found.undone.empty() && found.pending.size() == 2 && !fs::exists(box.vault));
+    // A restore doesn't touch them either, nor the copy of unknown origin.
+    fs::rename(before, box.vault);
+    CHECK(box.Backup().error.empty());
+    const auto result = box.Restore();
+    CHECK(result.restored.size() == 3 && ReadFile(local / L"Vault.vitool-restoring" / L"vault.dat") == "copy");
+    CHECK(ReadFile(local / L"Vault (before restore 2026-12-21 10.00.00)" / L"vault.dat") == "other");
+}
+
+TEST(AJournalCutWhileItWasWrittenIsRead) {
+    BackupSandbox box;
+    const auto file = box.places.journals / L"App.txt";
+    {
+        RestoreJournal journal;
+        journal.appId = L"{00000000-0000-0000-0000-000000000001}";
+        journal.steps.push_back({box.root / L"\u65e5 a", box.root / L"b", box.root / L"c", {}});
+        journal.steps.push_back({{}, {}, box.root / L"d.reg", L"Key"});
+        CHECK(journal.Create(file) && journal.Begin() && journal.HadNone(0) && journal.Exported(1));
+    }
+    const auto text = ReadFile(file);
+    WriteFile(file, text + "undone\t");   // cut here
+    {
+        auto journal = RestoreJournal::Open(file);
+        CHECK(journal && journal->begun && !journal->done && journal->steps.size() == 2 && journal->steps[0].target == box.root / L"\u65e5 a");
+        CHECK(journal->steps[0].hadNone && journal->steps[1].exported && journal->steps[1].key == L"Key" && !journal->steps[1].undone);
+        CHECK(journal->Undone(1));
+    }
+    CHECK(ReadFile(file) == text + "undone\t1\n");
+    for (const char* damaged : {"", "x", "x\n", "vitool-restore 1\nnone\t0\n", "vitool-restore 1\nwhat\n"}) {
+        WriteFile(file, damaged);
+        CHECK(!RestoreJournal::Open(file));
+        CHECK(RecoverRestores(box.places).pending.empty() && box.VaultIs("old"));
+    }
 }
 
 // A small app of another process. How it takes being asked to close:
@@ -529,7 +802,7 @@ int FakeApp(const std::wstring& manner) {
             if (how == L"polite") DestroyWindow(window);
             if (how == L"asks") ShowWindow(window, SW_SHOWNOACTIVATE);   // "Save before closing?"
             if (how == L"slow") SetTimer(window, 1, 700, nullptr);
-            if (how == L"busy") Sleep(1500), DestroyWindow(window);      // it is saving
+            if (how == L"busy") Sleep(3000), DestroyWindow(window);      // it is saving
             if (how == L"hung" || how == L"hungVisible") Sleep(60000);
             return 0;                                                    // "tray" stays, hidden
         }
@@ -555,7 +828,7 @@ TEST(OnlyAHungAppIsEnded) {
     AppFolder app{};
     const auto exe = app.path / L"Fake.exe";
     CHECK(CopyFileW(OwnPath().c_str(), exe.c_str(), FALSE));
-    const CloseTimeouts timeouts{1000, 1000};
+    const CloseTimeouts timeouts{2500, 1500};
     const struct { const wchar_t* manner; CloseResult result; bool alive; } cases[] = {
         {L"polite", CloseResult::Closed, false},       {L"slow", CloseResult::Closed, false},
         {L"asks", CloseResult::StillOpen, true},       {L"tray", CloseResult::StillOpen, true},
@@ -568,7 +841,7 @@ TEST(OnlyAHungAppIsEnded) {
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION process{};
         CHECK(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process));
-        const bool started = WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0;
+        const bool started = WaitForSingleObject(ready, 30000) == WAIT_OBJECT_0;
         CloseHandle(ready);
         const auto result = CloseProgramsIn(app.path, timeouts);
         const bool alive = WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT;
@@ -576,7 +849,7 @@ TEST(OnlyAHungAppIsEnded) {
         WaitForSingleObject(process.hProcess, 5000);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        std::cout << "  " << WideToUtf8(test.manner) << (alive ? ": left open\n" : ": closed\n");
+        std::cout << "  " << WideToUtf8(test.manner) << (started ? "" : " (did not start)") << (alive ? ": left open\n" : ": closed\n");
         CHECK(started && result == test.result && (alive || !test.alive));
         CHECK(test.alive || !alive);
     }
@@ -588,19 +861,28 @@ TEST(RestoreThatCannotCopyChangesNothing) {
     CHECK(box.Backup().error.empty());
     box.Write("new");
     // The copy stops halfway: one of the files it writes can't be created.
-    WriteFile(box.places.local / L"Vault.vitool-restoring" / L"vault.dat", "stale");
-    LockedFile lock(box.places.local / L"Vault.vitool-restoring" / L"vault.dat");
+    std::optional<LockedFile> lock;
+    box.places.onStep = [&] {
+        if (lock) return;
+        WriteFile(box.places.local / L"Vault.vitool-restoring" / L"vault.dat", "in the way");
+        lock.emplace(box.places.local / L"Vault.vitool-restoring" / L"vault.dat");
+    };
     int before = 0;
-    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return true; }, nullptr);
-    lock.Close();
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) { ++before; return std::wstring(); }, nullptr);
+    lock->Close();
     CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreFailed" && before == 2);
     CHECK(box.VaultIs("new"));
+    // The copy could not be deleted then. It is known to be one, so it is now.
+    CHECK(fs::exists(box.places.local / L"Vault.vitool-restoring"));
+    const auto found = RecoverRestores(box.places);
+    CHECK(found.undone.empty() && found.pending.empty() && found.leftovers.empty());
+    CHECK(!fs::exists(box.places.local / L"Vault.vitool-restoring") && fs::is_empty(box.places.journals));
 
     // And if the copy is gone when its turn comes, the current folder comes back.
     box.apps.resize(1);
     const auto lost = RestoreSettings(box.zip, box.apps, box.places, [&](const BackupApp&) {
         fs::remove_all(box.places.local / L"Vault.vitool-restoring");
-        return true;
+        return std::wstring();
     }, nullptr);
     CHECK(lost.failed.size() == 1 && lost.failed[0].error == L"restoreFailed" && lost.kept.empty());
     CHECK(box.VaultIs("new"));
@@ -611,9 +893,9 @@ TEST(AppsThatStayOpenAreSkipped) {
     CHECK(box.Backup().error.empty());
     box.Write("new");
     int after = 0;
-    const auto result = RestoreSettings(box.zip, box.apps, box.places, [](const BackupApp& app) { return app.name != L"Vault-App"; },
+    const auto result = RestoreSettings(box.zip, box.apps, box.places, [](const BackupApp& app) { return std::wstring(app.name == L"Vault-App" ? L"appOpen" : L""); },
                                         [&](const BackupApp&) { ++after; });
-    CHECK(result.failed.size() == 1 && result.failed[0].app == L"Vault-App" && result.failed[0].error == L"closeFailed");
+    CHECK(result.failed.size() == 1 && result.failed[0].app == L"Vault-App" && result.failed[0].error == L"appOpen");
     CHECK(box.VaultIs("new") && box.NotesAre("old") && after == 2 && result.restored.size() == 2);
 }
 
@@ -736,6 +1018,7 @@ TEST(TextHelpers) {
 
 int wmain(int argc, wchar_t** argv) {
     // The tests run this same program as the other processes they need.
+    if (argc == 5 && wcscmp(argv[1], L"--kill") == 0) return KilledChild(argv[2], argv[3], _wtoi(argv[4]));
     if (argc == 3 && wcscmp(argv[1], L"--fake-app") == 0) return FakeApp(argv[2]);
     int failed = 0;
     for (const auto& test : Tests()) {

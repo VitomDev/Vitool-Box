@@ -7,7 +7,8 @@
 // Those folders can hold data that exists nowhere else (a password vault, a
 // history), so neither side ever leaves it half done: a backup only replaces
 // an older file once it is complete, and a restore moves the current data
-// aside, keeps it, and puts it back if anything fails.
+// aside, keeps it, and puts it back if anything fails, even if Vitool Box is
+// ended halfway (see restore_journal.h).
 #pragma once
 
 #include <filesystem>
@@ -41,7 +42,12 @@ struct BackupPlaces {
     std::filesystem::path roaming;
     std::filesystem::path local;
     std::filesystem::path staging;   // emptied on every use
+    std::filesystem::path journals;  // one file per app being restored
     RegistryStore* registry = nullptr;
+    // Whether the app is running: a restore cut off is not put back under it.
+    std::function<bool(const std::wstring& appId)> isOpen;
+    // For the tests: called after each change made to an app or its journal.
+    std::function<void()> onStep;
 };
 BackupPlaces UserPlaces();
 
@@ -65,12 +71,23 @@ struct BackupContents {
     long long madeAt = 0;                 // Unix time in milliseconds, 0 if unknown
 };
 
+// What became of the restores that were cut off.
+struct InterruptedRestores {
+    std::vector<std::wstring> undone;               // these apps have their data from before again
+    std::vector<std::filesystem::path> finished;    // they had ended: the data from before, kept
+    std::vector<std::filesystem::path> pending;     // the data from before of the ones to put back by hand
+    std::vector<std::filesystem::path> aside;       // moved out of the way to put the data back
+    std::vector<std::filesystem::path> leftovers;   // unfinished copies of a backup, of unknown origin
+};
+
 struct RestoreResult {
     std::wstring error;
     std::vector<std::wstring> restored;
     std::vector<AppProblem> failed;               // left as they were before the restore
     std::vector<std::filesystem::path> kept;      // the data from before the restore
+    std::vector<std::filesystem::path> aside;     // written by an app during its restore, moved out of the way
     std::vector<std::wstring> installed;
+    InterruptedRestores interrupted;              // found before starting
 };
 
 bool IsValidSettingsEntry(std::wstring_view entry);
@@ -91,11 +108,17 @@ BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vecto
 // Which of the apps the archive has settings for. Changes nothing.
 BackupContents InspectBackup(const std::filesystem::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places);
 
+// Puts back what a restore that was cut off left halfway, when there is no
+// doubt about it, and says where the data is otherwise. Never deletes or
+// overwrites anything but the copies the restore had made. For when Vitool
+// Box starts; RestoreSettings does it too.
+InterruptedRestores RecoverRestores(const BackupPlaces& places);
+
 // before() runs right before an app's settings are replaced (to close it) and
-// returns whether it is safe to go on; after() runs once the app is done,
-// restored or not, if before() said yes.
+// returns an error key if it is not safe to go on; after() runs once the app
+// is done, restored or not, if before() returned none.
 RestoreResult RestoreSettings(const std::filesystem::path& zip, const std::vector<BackupApp>& apps, const BackupPlaces& places,
-                              const std::function<bool(const BackupApp&)>& before,
+                              const std::function<std::wstring(const BackupApp&)>& before,
                               const std::function<void(const BackupApp&)>& after);
 
 }  // namespace vitool

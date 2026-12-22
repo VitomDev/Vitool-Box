@@ -115,6 +115,8 @@ async function onHostMessage(message) {
       state.group = message.group === '1';
       // Started again after a self-update that failed: say why on the banner.
       if (message.updateError) state.errors.hub = message.updateError;
+      // Something a restore left halfway is being put back: its message follows.
+      if (message.restoring === '1' && !state.backupMessage) state.backupMessage = { working: true };
       $('brand-version').textContent = `v${message.version}`;
       renderBanner();
       if (state.view === 'settings') renderSettings();
@@ -200,6 +202,15 @@ async function onHostMessage(message) {
       if (!message.error) offerBackupInstalls(message.installed || '');
       runQueue();
       break;
+    case 'restoreInterrupted': {
+      const lines = interruptedReport(message);
+      state.backupMessage = lines.length ? { lines } : null;
+      backupEnded();
+      if (lines.length) state.interrupted = lines;
+      showInterrupted();
+      runQueue();
+      break;
+    }
     case 'size':
       state.sizes[message.appId] = Number(message.bytes);
       document.querySelectorAll(`[data-size="${CSS.escape(message.appId)}"]`).forEach((node) => {
@@ -225,7 +236,7 @@ function refreshInstalled() {
 // Texts the host shows itself: tray menu and the close confirmation.
 function sendHostStrings() {
   send({
-    type: 'strings', closeBusy: t('closeBusy'), trayOpen: t('trayOpen'), trayCheck: t('trayCheck'), trayQuit: t('trayQuit'),
+    type: 'strings', closeBusy: t('closeBusy'), restoring: t('restoring'), trayOpen: t('trayOpen'), trayCheck: t('trayCheck'), trayQuit: t('trayQuit'),
     trayTip: trayTip(), groupHint: t('groupHint'),
   });
 }
@@ -872,7 +883,10 @@ function confirmDialog(title, text, okLabel, onOk, danger, onCancel, extra = {})
   const close = () => {
     $('dialog').hidden = true;
     if (opener && opener.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
-    setTimeout(runQueue);
+    setTimeout(() => {
+      showInterrupted();
+      runQueue();
+    });
   };
   $('dialog-ok').onclick = () => { close(); onOk(); };
   $('dialog-cancel').onclick = () => { close(); if (onCancel) onCancel(); };
@@ -1433,7 +1447,7 @@ function backupEnded() {
 }
 
 function repoName(repo) {
-  return (appByRepo(repo) || { name: repo }).name;
+  return (appByRepo(repo) || { name: prettyName(repo) }).name;
 }
 
 function repoNames(list) {
@@ -1464,7 +1478,46 @@ function restoreReport(message) {
   }
   const kept = (message.kept || '').trim();
   if (kept) lines.push({ error: false, text: `${t('restoreKept')}\n${kept}` });
+  const aside = (message.aside || '').trim();
+  if (aside) lines.push({ error: false, text: `${t('restoreAside')}\n${aside}` });
+  lines.push(...interruptedReport(message));
+  writeJson(TOLD_KEY, state.told);
   return lines.length ? { lines } : null;
+}
+
+// What was found of restores that were cut off (by a power cut, say). The host
+// finds the same folders on every start; each is only told once.
+const TOLD_KEY = 'vitool.restoreTold.v1';
+
+function interruptedReport(message) {
+  const saved = readJson(TOLD_KEY, []);
+  const told = new Set(Array.isArray(saved) ? saved : []);
+  const paths = (text) => (text || '').split('\n').filter((path) => path && !told.has(path));
+  const lines = [];
+  const undone = repoNames(message.cutUndone);
+  if (undone) lines.push({ error: false, text: t('cutUndone', { apps: undone }) });
+  for (const [list, key, error] of [
+    [paths(message.cutPending), 'cutPending', true],
+    [paths(message.cutFinished), 'restoreKept', false],
+    [paths(message.cutAside), 'restoreAside', false],
+    [paths(message.cutLeftovers), 'cutLeftovers', false],
+  ]) {
+    if (!list.length) continue;
+    lines.push({ error, text: `${t(key)}\n${list.join('\n')}` });
+    list.forEach((path) => told.add(path));
+  }
+  // Saved once it has been seen.
+  state.told = [...told];
+  return lines;
+}
+
+// It is about the user's data, so it is not left for them to find in Settings.
+function showInterrupted() {
+  if (!state.interrupted || document.hidden || !$('dialog').hidden) return;
+  const text = state.interrupted.map((line) => line.text).join('\n\n');
+  state.interrupted = null;
+  writeJson(TOLD_KEY, state.told);
+  confirmDialog(t('cutTitle'), text, t('gotIt'), () => {}, false, null, { noCancel: true });
 }
 
 function startBackup() {
@@ -1649,6 +1702,7 @@ window.addEventListener('focus', () => { if (state.apps.length) refreshInstalled
 // Shown for the first time after a hidden start: run what was held back.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
+  showInterrupted();
   maybeShowWhatsNew();
   if (!state.hidden) return;
   state.hidden = false;
