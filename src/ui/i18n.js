@@ -939,6 +939,8 @@ function errorText(error) {
   // Several codes (paths, one per line) come as "restoreNotUndone|C:\\a|C:\\b".
   const [key, ...codes] = String(error).split('|');
   const code = codes.length > 1 ? `\n${codes.join('\n')}` : codes[0];
+  // Without a path there is nothing to say where it is.
+  if (key === 'restoreNotUndone' && !code) return t('err.restoreFailed');
   return STRINGS.en[`err.${key}`] ? t(`err.${key}`, { code }) : t('err.unknown');
 }
 

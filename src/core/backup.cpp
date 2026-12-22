@@ -820,10 +820,17 @@ fs::path JournalOf(const std::wstring& app, const BackupPlaces& places) {
     return places.journals / (app + L".txt");
 }
 
-std::wstring NotUndone(const RestoreJournal& journal) {
+bool IsOpen(const RestoreJournal& journal, const BackupPlaces& places) {
+    return places.isOpen && places.isOpen(journal.appId);
+}
+
+std::wstring NotUndone(const RestoreJournal& journal, const BackupPlaces& places) {
+    const auto previous = PreviousData(journal);
+    // Everything is in its place: only the copies are left to delete.
+    if (previous.empty()) return IsOpen(journal, places) ? L"appOpen" : L"restoreFailed";
     // One path per "|", which no path can have.
     std::wstring error = L"restoreNotUndone";
-    for (const auto& path : PreviousData(journal)) error += L"|" + path.wstring();
+    for (const auto& path : previous) error += L"|" + path.wstring();
     return error;
 }
 
@@ -835,8 +842,11 @@ void RestoreApp(const BackupApp& app, const Archive& archive, const BackupPlaces
     if (!FindSteps(app, archive, places, steps)) return fail(L"restoreInvalid");
     if (steps.empty()) return;
 
-    // Its last restore is still halfway: another one would mix them up.
-    if (const auto old = RestoreJournal::Open(JournalOf(app.name, places), places.roaming, places.local); old && !old->settled && !old->done) return fail(NotUndone(*old));
+    // Its last restore is still halfway: another one would mix them up. If that
+    // is because the app is open, closing it is all it takes.
+    if (const auto old = RestoreJournal::Open(JournalOf(app.name, places), places.roaming, places.local); old && !old->settled && !old->done) {
+        return fail(IsOpen(*old, places) ? L"appOpen" : NotUndone(*old, places));
+    }
 
     RestoreJournal journal;
     journal.app = app.name;
@@ -915,7 +925,7 @@ void RestoreApp(const BackupApp& app, const Archive& archive, const BackupPlaces
             // The journal stays: the next start tries again.
             DeleteCopies(journal);
             DeleteExports(journal);
-            fail(NotUndone(journal));
+            fail(NotUndone(journal, places));
         }
     }
     if (after) after(app);
@@ -934,7 +944,7 @@ void RecoverRestore(RestoreJournal& journal, const BackupPlaces& places, Interru
     if (journal.done) return tell(result.finished);
     if (journal.settled) return tell(result.pending);
     if (journal.begun) {
-        if (places.isOpen && places.isOpen(journal.appId)) {
+        if (IsOpen(journal, places)) {
             add(result.pending);
             return;
         }

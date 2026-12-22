@@ -1058,8 +1058,40 @@ TEST(NothingIsPutBackUnderAnOpenApp) {
     box.places.isOpen = [&](const std::wstring& appId) { return isOpen && appId == box.apps[0].appId; };
     const auto found = RecoverRestores(box.places);
     CHECK(found.undone.empty() && found.pending.size() == 1 && ReadFile(box.vault / L"vault.dat") == "old");
+    // Another restore says what to do, and does it once it is closed.
+    box.apps.resize(1);
+    auto result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"appOpen" && result.interrupted.pending == found.pending);
+    CHECK(ReadFile(box.vault / L"vault.dat") == "old" && ReadFile(found.pending[0] / L"vault.dat") == "new");
     isOpen = false;
-    CHECK(RecoverRestores(box.places).undone.size() == 1 && box.VaultIs("new"));
+    result = box.Restore();
+    CHECK(result.interrupted.undone.size() == 1 && result.restored.size() == 1 && box.VaultIs("old") && ReadFile(result.kept[0] / L"vault.dat") == "new");
+}
+
+TEST(NoPathIsPromisedWhenNothingWasTouched) {
+    BackupSandbox box;
+    CHECK(box.Backup().error.empty());
+    box.Write("new");
+    box.apps.resize(1);
+    // The copy can't be made, nor deleted: what is left of it waits.
+    const auto file = box.places.local / L"Vault.vitool-restoring" / L"vault.dat";
+    std::optional<LockedFile> lock;
+    box.places.onStep = [&] {
+        if (lock) return;
+        WriteFile(file, "in the way");
+        lock.emplace(file);
+    };
+    CHECK(box.Restore().failed.size() == 1);
+    bool isOpen = false;
+    box.places.isOpen = [&](const std::wstring&) { return isOpen; };
+    auto result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"restoreFailed" && box.VaultIs("new"));
+    isOpen = true;
+    result = box.Restore();
+    CHECK(result.failed.size() == 1 && result.failed[0].error == L"appOpen" && box.VaultIs("new"));
+    isOpen = false;
+    lock->Close();
+    CHECK(box.Restore().restored.size() == 1 && box.VaultIs("old"));
 }
 
 TEST(CutRestoresWithoutAJournalGoByTheirNames) {
