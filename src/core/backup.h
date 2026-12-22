@@ -79,7 +79,8 @@ bool IsValidSettingsEntry(std::wstring_view entry);
 // that are not valid are left out.
 std::vector<BackupApp> ParseBackupSpec(std::wstring_view spec);
 
-// Whether a .reg file only writes to (or deletes) the key and its subkeys.
+// Whether a .reg file is one as "reg export" writes them and only has the key
+// and its subkeys. Anything reg.exe might read otherwise is refused.
 bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key);
 
 // installed: the AppIds of the apps installed now, kept in the archive so a

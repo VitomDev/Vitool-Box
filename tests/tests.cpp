@@ -202,14 +202,60 @@ TEST(BackupSpecIsParsed) {
     CHECK(apps[0].entries.size() == 1);
 }
 
-TEST(RestoredRegistryFilesAreChecked) {
-    const std::wstring key = L"HKEY_CURRENT_USER\\Software\\Vela System Monitor";
-    CHECK(RegFileOnlyTouches(L"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Vela System Monitor]\r\n\"A\"=dword:00000001\r\n"
-                             L"[HKEY_CURRENT_USER\\Software\\Vela System Monitor\\Sub]\r\n", key));
-    CHECK(!RegFileOnlyTouches(L"Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n", key));
-    CHECK(!RegFileOnlyTouches(L"Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Vela System Monitor Evil]\r\n", key));
-    CHECK(!RegFileOnlyTouches(L"Windows Registry Editor Version 5.00\r\n[-HKEY_CURRENT_USER\\Software]\r\n", key));
-    CHECK(!RegFileOnlyTouches(L"[HKEY_CURRENT_USER\\Software\\Vela System Monitor]\r\n", key));
+const std::wstring kHeader = L"Windows Registry Editor Version 5.00\r\n\r\n";
+const std::wstring kVault = L"HKEY_CURRENT_USER\\Software\\Vault";
+const std::wstring kRun = L"[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]";
+
+TEST(GenuineRegistryExportsPass) {
+    // As reg.exe writes them.
+    CHECK(RegFileOnlyTouches(kHeader + L"[HKEY_CURRENT_USER\\Software\\Vault]\r\n\r\n", kVault));
+    CHECK(RegFileOnlyTouches(kHeader +
+        L"[HKEY_CURRENT_USER\\Software\\Vault]\r\n"
+        L"@=\"default\"\r\n"
+        L"\"Dword\"=dword:0000ff01\r\n"
+        L"\"Path\"=\"C:\\\\Users\\\\x\\\\a.txt\"\r\n"
+        L"\"Quote \\\"and\\\" [bracket]\"=\"say \\\"hi\\\" [HKEY_LOCAL_MACHINE\\\\x] ; = \\\\\"\r\n"
+        L"\"Empty\"=\"\"\r\n"
+        L"\"Lines\"=\"first\r\nsecond [x]\r\n\r\nlast\"\r\n"
+        L"\"Unicode \u00f1 \u65e5\"=\"\u65e5\u672c \u20ac\"\r\n"
+        L"\"None\"=hex(0):\r\n"
+        L"\"NoBytes\"=hex:\r\n"
+        L"\"Expand\"=hex(2):25,00,41,00,00,00\r\n"
+        L"\"Long name that leaves no room for bytes in the first line of the value\"=hex:\\\r\n  01,02\r\n"
+        L"\"Bytes\"=hex:37,37,32,30,31,36,37,38,30,39,33,36,\\\r\n  37,39,31,39,\\\r\n  39,00\r\n"
+        L"\"Qword\"=hex(b):01,00,00,00,00,00,00,00\r\n"
+        L"\r\n"
+        L"[HKEY_CURRENT_USER\\Software\\Vault\\Sub [1]]\r\n"
+        L"\"A\"=dword:00000001\r\n\r\n", kVault));
+    CHECK(RegFileOnlyTouches(kHeader + L"[HKEY_CURRENT_USER\\SOFTWARE\\vault]\r\n", kVault));
+}
+
+TEST(HostileRegistryFilesAreRefused) {
+    const auto good = kHeader + L"[HKEY_CURRENT_USER\\Software\\Vault]\r\n\"a\"=\"b\"\r\n";
+    CHECK(RegFileOnlyTouches(good, kVault));
+    CHECK(!RegFileOnlyTouches(good + kRun + L"\r\n", kVault));
+    // What can come before a key, and what can end the line before it.
+    for (const wchar_t* before : {L"\t", L" ", L"\u00a0", L"\v", L"\f", L"\ufeff", L"\u3000", L"\x01", L"\t \t", L"\r", L"\r\r", L"\n\t"}) {
+        CHECK(!RegFileOnlyTouches(good + before + kRun + L"\r\n", kVault));
+        CHECK(!RegFileOnlyTouches(good + L";c" + L"\r" + before + kRun + L"\r\n", kVault));
+    }
+    for (const wchar_t* line : {L";c\r", L";c\n", L";c\v", L";c\f", L";c\u0085", L";c\u2028", L";c\u2029", L";c\\\r\n", L"\"x\"=hex:01,\\\r\n", L"\"x\"=\"y\r\n",
+                                L"\"x\"=\"y\\\r\n", L"\"x\"=dword:00000001\r", L"\"x\"=\"y\"\r"}) {
+        CHECK(!RegFileOnlyTouches(good + line + kRun + L"\r\n\"z\"=\"w\"\r\n", kVault));
+    }
+    CHECK(!RegFileOnlyTouches(good + std::wstring(L";c\0", 3) + kRun + L"\r\n", kVault));
+    // Neither of these is something reg.exe exports.
+    for (const wchar_t* line : {L"garbage", L"\"x\"", L"\"x\"=", L"\"x\"=-", L"\"x\"=\"y\"z", L"\"x\"=\"y", L"\"x\"=dword:", L"\"x\"=dword:123456789", L"\"x\"=dword:0z",
+                                L"\"x\"=hex:1", L"\"x\"=hex:01 02", L"\"x\"=hex:01,\\", L"\"x\"=hex(:01", L"\"x\"=\"\\n\"", L" \"x\"=\"y\"", L"x=\"y\"",
+                                L"[-HKEY_CURRENT_USER\\Software\\Vault]", L"[HKEY_CURRENT_USER\\Software\\Vault", L"[HKEY_CURRENT_USER\\Software\\Vault] x",
+                                L"[HKEY_CURRENT_USER\\Software\\Vault Evil]", L"[HKEY_CURRENT_USER\\Software]", L"[HKCU\\Software\\Vault]"}) {
+        CHECK(!RegFileOnlyTouches(good + line + L"\r\n", kVault));
+    }
+    CHECK(!RegFileOnlyTouches(L"", kVault));
+    CHECK(!RegFileOnlyTouches(L"REGEDIT4\r\n\r\n[HKEY_CURRENT_USER\\Software\\Vault]\r\n", kVault));
+    CHECK(!RegFileOnlyTouches(L"[HKEY_CURRENT_USER\\Software\\Vault]\r\n", kVault));
+    CHECK(!RegFileOnlyTouches(kHeader + L"\"a\"=\"b\"\r\n", kVault));
+    CHECK(!RegFileOnlyTouches(L"Windows Registry Editor Version 5.00 \r\n" + kRun, kVault));
 }
 
 // The registry, in memory: an exported key is a .reg file with one value.

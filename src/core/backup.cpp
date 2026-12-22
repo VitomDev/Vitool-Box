@@ -4,6 +4,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cwctype>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -149,12 +150,17 @@ RegistryStore::Presence FindPath(const fs::path& path) {
     return type == fs::file_type::none ? RegistryStore::Presence::Unknown : RegistryStore::Presence::Present;
 }
 
+// Empty when it can't be told how reg.exe would read it: its files are UTF-16.
 std::wstring ReadRegFile(const fs::path& file) {
     std::ifstream input(file, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
-        return std::wstring(reinterpret_cast<const wchar_t*>(bytes.data() + 2), (bytes.size() - 2) / sizeof(wchar_t));
+    if (bytes.size() >= 2 && bytes[0] == '\xFF' && bytes[1] == '\xFE') {
+        if (bytes.size() % 2 != 0) return {};
+        std::wstring text((bytes.size() - 2) / sizeof(wchar_t), L'\0');
+        memcpy(text.data(), bytes.data() + 2, bytes.size() - 2);
+        return text;
     }
+    if (std::any_of(bytes.begin(), bytes.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) return {};
     return Utf8ToWide(bytes);
 }
 
@@ -411,30 +417,140 @@ std::vector<BackupApp> ParseBackupSpec(std::wstring_view spec) {
     return apps;
 }
 
-bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key) {
-    const auto allowed = ToLower(key);
-    bool header = false;
-    while (!content.empty()) {
-        const auto end = content.find(L'\n');
-        auto line = content.substr(0, end);
-        content = end == std::wstring_view::npos ? std::wstring_view() : content.substr(end + 1);
-        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) line.remove_suffix(1);
-        while (!line.empty() && line.front() == L' ') line.remove_prefix(1);
-        if (line.empty()) continue;
-        if (!header) {
-            if (line != L"Windows Registry Editor Version 5.00" && line != L"REGEDIT4") return false;
-            header = true;
-            continue;
+namespace {
+
+bool IsLineBreak(wchar_t c) {
+    return c == L'\r' || c == L'\n' || c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029;
+}
+
+bool IsHexText(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+// Reads a .reg file as "reg export" writes it, and nothing else.
+class RegFileReader {
+public:
+    RegFileReader(std::wstring_view text, std::wstring_view key) : text_(text), allowed_(ToLower(key)) {}
+
+    bool Accept() {
+        if (text_.find(L'\0') != std::wstring_view::npos || !NoStrayKeys()) return false;
+        if (!Take(L"Windows Registry Editor Version 5.00") || !EndOfLine()) return false;
+        bool key = false;
+        while (at_ < text_.size()) {
+            const wchar_t c = text_[at_];
+            if (c == L'\r' || c == L'\n') {
+                ++at_;
+            } else if (c == L';') {
+                RestOfLine();
+            } else if (c == L'[') {
+                if (!IsAllowedKey(RestOfLine())) return false;
+                key = true;
+            } else if (!key || !Value()) {
+                return false;
+            }
         }
-        if (line.front() != L'[') continue;
-        line.remove_prefix(1);
-        if (!line.empty() && line.front() == L'-') line.remove_prefix(1);
-        const auto close = line.find(L']');
-        if (close == std::wstring_view::npos) return false;
-        const auto target = ToLower(line.substr(0, close));
-        if (target != allowed && !StartsWith(target, allowed + L"\\")) return false;
+        return true;
     }
-    return header;
+
+private:
+    // reg.exe is laxer than this reader about what ends a line and what can
+    // come before a key. So whatever looks like the start of one, anywhere (in
+    // a comment, in the second line of a text), has to be an allowed one too.
+    bool NoStrayKeys() const {
+        bool start = true;
+        for (size_t at = 0; at < text_.size(); ++at) {
+            const wchar_t c = text_[at];
+            if (IsLineBreak(c)) {
+                start = true;
+            } else if (start && c == L'[') {
+                size_t end = at;
+                while (end < text_.size() && !IsLineBreak(text_[end])) ++end;
+                if (!IsAllowedKey(text_.substr(at, end - at))) return false;
+                start = false;
+            } else if (start && c > 0x20 && c != 0x7F && c != 0xFEFF && !std::iswspace(c) && !std::iswcntrl(c)) {
+                start = false;
+            }
+        }
+        return true;
+    }
+
+    bool IsAllowedKey(std::wstring_view line) const {
+        if (line.size() < 2 || line.front() != L'[' || line.back() != L']') return false;
+        const auto target = ToLower(line.substr(1, line.size() - 2));
+        return target == allowed_ || StartsWith(target, allowed_ + L"\\");
+    }
+
+    std::wstring_view RestOfLine() {
+        const size_t start = at_;
+        while (at_ < text_.size() && text_[at_] != L'\r' && text_[at_] != L'\n') ++at_;
+        return text_.substr(start, at_ - start);
+    }
+
+    bool Take(std::wstring_view expected) {
+        if (text_.substr(at_, expected.size()) != expected) return false;
+        at_ += expected.size();
+        return true;
+    }
+
+    bool EndOfLine() {
+        return at_ == text_.size() || text_[at_] == L'\r' || text_[at_] == L'\n';
+    }
+
+    // "text", with \\ and \" inside. A text can have line breaks of its own.
+    bool Quoted() {
+        if (!Take(L"\"")) return false;
+        for (; at_ < text_.size(); ++at_) {
+            if (text_[at_] == L'"') {
+                ++at_;
+                return true;
+            }
+            if (text_[at_] == L'\\') {
+                ++at_;
+                if (at_ == text_.size() || (text_[at_] != L'\\' && text_[at_] != L'"')) return false;
+            }
+        }
+        return false;
+    }
+
+    // aa,bb,\ and on to the next line, which starts with spaces.
+    bool Bytes() {
+        for (;;) {
+            if (Take(L"\\")) {
+                if (!Take(L"\r\n") && !Take(L"\n")) return false;
+                while (Take(L" ")) {}
+            } else if (EndOfLine()) {
+                return true;
+            }
+            if (at_ + 2 > text_.size() || !IsHexText(text_[at_]) || !IsHexText(text_[at_ + 1])) return false;
+            at_ += 2;
+            if (!Take(L",") && !EndOfLine()) return false;
+        }
+    }
+
+    bool Value() {
+        if (!Take(L"@") && !Quoted()) return false;
+        if (!Take(L"=")) return false;
+        if (at_ < text_.size() && text_[at_] == L'"') return Quoted() && EndOfLine();
+        if (Take(L"dword:")) {
+            const auto digits = RestOfLine();
+            return !digits.empty() && digits.size() <= 8 && std::all_of(digits.begin(), digits.end(), IsHexText);
+        }
+        if (Take(L"hex:")) return Bytes();
+        if (!Take(L"hex(")) return false;
+        const size_t start = at_;
+        while (at_ < text_.size() && IsHexText(text_[at_])) ++at_;
+        return at_ > start && at_ - start <= 8 && Take(L"):") && Bytes();
+    }
+
+    std::wstring_view text_;
+    std::wstring allowed_;
+    size_t at_ = 0;
+};
+
+}  // namespace
+
+bool RegFileOnlyTouches(std::wstring_view content, std::wstring_view key) {
+    return RegFileReader(content, key).Accept();
 }
 
 BackupResult BackupSettings(const std::vector<BackupApp>& apps, const std::vector<std::wstring>& installed, const fs::path& zip,
