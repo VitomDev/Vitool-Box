@@ -463,6 +463,57 @@ TEST(BackupsThatAreNotOurs) {
     CHECK(box.VaultIs("old") && box.Folders() == 2);
 }
 
+TEST(FilesWithAnyNameAreBackedUp) {
+    BackupSandbox box;
+    // The names of another language, an emoji, folders, and two that look like
+    // the ones used in the archive.
+    const std::vector<fs::path> files{L"\u65e5\u672c\u8a9e.txt", L"\U0001F600.dat", L"\u0416\u03b1 \u00e9.txt", fs::path(L"\u65e5\u8a18") / L"\u4e00.txt",
+                                      fs::path(L"\u65e5\u8a18") / L"plain.txt", L"~v1", fs::path(L"~v2") / L"\u65e5\u672c\u8a9e.txt"};
+    const auto check = [&](const fs::path& folder, const std::string& text) {
+        return std::all_of(files.begin(), files.end(), [&](const fs::path& file) { return ReadFile(folder / file) == text; });
+    };
+    for (const auto& file : files) WriteFile(box.vault / file, "old");
+    const auto saved = box.Backup();
+    CHECK(saved.error.empty() && saved.failed.empty() && saved.saved.size() == 3);
+    CHECK(check(box.vault, "old"));
+    for (const auto& file : files) WriteFile(box.vault / file, "new");
+    const auto result = box.Restore();
+    CHECK(result.restored.size() == 3 && check(box.vault, "old") && check(result.kept[0], "new"));
+    CHECK(FolderSize(box.vault) == FolderSize(result.kept[0]) && fs::is_empty(box.places.staging));
+
+    // Nor does the place of the backup, or of the user's folders, matter.
+    const auto other = box.root / L"\u65e5\u672c \u0416";
+    fs::create_directories(other);
+    box.zip = other / L"\u8a2d\u5b9a.zip";
+    box.places.staging = other / L"staging";
+    CHECK(box.Backup().error.empty() && box.Restore().restored.size() == 3 && check(box.vault, "old"));
+}
+
+TEST(NamesInAnArchiveStayInTheirFolder) {
+    BackupSandbox box;
+    const auto archive = box.root / L"made up";
+    WriteFile(archive / L"vitool-backup.txt", "x");
+    WriteFile(archive / L"Notes-App" / L"APPDATA" / L"Notes" / L"~v1", "evil");
+    const std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
+    for (const char* name : {"..\\..\\x", "../x", "C:x", "..", ""}) {
+        WriteFile(archive / L"file-names.txt", std::string("1\t") + name + "\n");
+        fs::remove(box.zip);
+        CHECK(_wsystem(command.c_str()) == 0);
+        CHECK(box.Restore().error == L"notABackup" && box.NotesAre("old") && box.VaultIs("old"));
+    }
+}
+
+TEST(BackupsOfOlderVersionsAreRestored) {
+    // Made by tar.exe with the names as they are, and no list of them.
+    BackupSandbox box;
+    const auto archive = box.root / L"older";
+    WriteFile(archive / L"vitool-backup.txt", "x");
+    WriteFile(archive / L"Notes-App" / L"APPDATA" / L"Notes" / L"caf\u00e9.txt", "older");
+    const std::wstring command = L"%SystemRoot%\\System32\\tar.exe -a -c -f \"" + box.zip.wstring() + L"\" -C \"" + archive.wstring() + L"\" .";
+    CHECK(_wsystem(command.c_str()) == 0);
+    CHECK((box.Restore().restored == Names{L"Notes-App"}) && box.NotesAre("older"));
+}
+
 TEST(BackupOfOnlyTheInstalledList) {
     BackupSandbox box;
     fs::remove_all(box.vault);
