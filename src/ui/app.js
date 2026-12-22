@@ -49,9 +49,9 @@ const state = {
   backupMessage: null,
   sizes: {},       // appId -> bytes on disk, null while asked
   homeScroll: 0,   // where the list was when an app was opened
-  quiet: {},       // appId -> true: updated in the background, without questions
+  quiet: {},       // appId -> appId@version being updated in the background, without questions
   quietDone: [],   // names of the apps updated in the background, for the notification
-  skipped: new Set(), // appId@version left for later because the app was open
+  skipped: new Set(), // appId@version not tried again in the background until the next periodic check
 };
 
 const $ = (id) => document.getElementById(id);
@@ -144,8 +144,8 @@ async function onHostMessage(message) {
       if (app && state.quiet[app.appId]) {
         // Updated in the background: never close an app someone is using.
         // It waits for the next check, and its notification goes out as usual.
+        state.skipped.add(state.quiet[app.appId]);
         delete state.quiet[app.appId];
-        state.skipped.add(`${app.appId}@${app.version}`);
         runQueue();
         reportUpdates();
         notifyQuietUpdates();
@@ -157,6 +157,9 @@ async function onHostMessage(message) {
     }
     case 'done':
       delete state.busy[message.appId];
+      // One attempt per check, whatever its result: the installed list that
+      // follows would start a failed update again, and again.
+      if (state.quiet[message.appId]) state.skipped.add(state.quiet[message.appId]);
       if (message.error === 'checksum' && message.appId !== 'hub' && await retriedWithNewCatalog(message.appId)) break;
       if (message.error && message.error !== 'cancelled') state.errors[message.appId] = message.error;
       delete state.sizes[message.appId];
@@ -816,14 +819,15 @@ function reportUpdates() {
 }
 
 // "Install updates in the background": while Vitool Box waits in the
-// notification area, updates go in without asking. Apps that are open are
-// left alone (they get the usual notification instead).
+// notification area, updates go in without asking. Apps that are open, and
+// the ones Windows would ask for administrator permission for, are left alone
+// (they get the usual notification instead).
 function backgroundUpdates() {
   return state.settings.bgUpdate && state.startup && (document.hidden || state.hidden);
 }
 
 function willUpdateQuietly(app) {
-  return backgroundUpdates() && !state.skipped.has(`${app.appId}@${app.version}`);
+  return backgroundUpdates() && !app.admin && !state.skipped.has(`${app.appId}@${app.version}`);
 }
 
 function maybeBackgroundUpdate() {
@@ -831,7 +835,7 @@ function maybeBackgroundUpdate() {
   if (Object.keys(state.busy).length || state.queue.length) return;
   const apps = updatableApps().filter(willUpdateQuietly);
   if (!apps.length) return;
-  for (const app of apps) state.quiet[app.appId] = true;
+  for (const app of apps) state.quiet[app.appId] = `${app.appId}@${app.version}`;
   enqueue(apps);
 }
 
@@ -848,7 +852,13 @@ let checkTimer = null;
 
 function scheduleChecks() {
   clearInterval(checkTimer);
-  checkTimer = state.startup ? setInterval(loadCatalog, CHECK_HOURS * 3600 * 1000) : null;
+  checkTimer = state.startup ? setInterval(periodicCheck, CHECK_HOURS * 3600 * 1000) : null;
+}
+
+// What failed or was open last time gets another try.
+function periodicCheck() {
+  state.skipped.clear();
+  loadCatalog();
 }
 
 // --- Rendering -----------------------------------------------------------------
