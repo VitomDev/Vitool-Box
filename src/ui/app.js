@@ -294,9 +294,43 @@ function toRelease(release, pattern) {
   };
 }
 
+// The rest of the UI trusts the types of these fields, so an app with one that
+// is not what it should be is left out, and only that app.
+const isText = (value) => typeof value === 'string';
+const isTextOrNothing = (value) => value === undefined || value === null || isText(value);
+const isTextList = (value) => Array.isArray(value) && value.every(isText);
+
+function isAsset(asset) {
+  return Boolean(asset) && isText(asset.name) && isText(asset.url) && isText(asset.sha256) && Number.isFinite(asset.size);
+}
+
+function isRelease(release) {
+  return Boolean(release) && isText(release.version) && isText(release.notesHtml) &&
+    isTextOrNothing(release.date) && isTextOrNothing(release.url) && (release.asset === null || isAsset(release.asset));
+}
+
+function isApp(app) {
+  return Boolean(app) &&
+    [app.repo, app.branch, app.name, app.tagline, app.description, app.category, app.appId, app.homepage, app.version, app.notesHtml].every(isText) &&
+    [app.icon, app.exe, app.installer, app.createdAt, app.updatedAt, app.releaseUrl, app.readmeHtml].every(isTextOrNothing) &&
+    /^[\w.-]+$/.test(app.repo) && /^\{[0-9A-F-]{36}\}$/.test(app.appId) && typeof app.admin === 'boolean' &&
+    isTextList(app.screenshots) && isTextList(app.settings) && (app.asset === null || isAsset(app.asset)) &&
+    (app.releaseList === undefined || (Array.isArray(app.releaseList) && app.releaseList.every(isRelease)));
+}
+
+// The app a catalog entry describes, or null when it isn't valid.
+function readApp(build) {
+  try {
+    const app = build();
+    return isApp(app) ? app : null;
+  } catch {
+    return null;
+  }
+}
+
 // repo: the repository as the GitHub API describes it; release: its latest release.
 function toApp(repo, manifest, release, extra = {}) {
-  if (!manifest || !/^\{[0-9A-Fa-f-]{36}\}$/.test(manifest.appId || '') || !release) return null;
+  if (!manifest || !release) return null;
   const branch = repo.default_branch;
   const latest = toRelease(release, manifest.installer);
   return {
@@ -307,12 +341,12 @@ function toApp(repo, manifest, release, extra = {}) {
     description: repo.description || '',
     category: manifest.category || 'Tools',
     icon: rawUrl(repo, branch, manifest.icon),
-    screenshots: (manifest.screenshots || []).map((path) => rawUrl(repo, branch, path)).filter(Boolean),
+    screenshots: (manifest.screenshots ?? []).map((path) => rawUrl(repo, branch, path)).filter(Boolean),
     appId: manifest.appId.toUpperCase(),
     exe: manifest.exe || null,
     installer: manifest.installer || null,
-    admin: manifest.admin === true,
-    settings: Array.isArray(manifest.settings) ? manifest.settings.filter((entry) => typeof entry === 'string') : [],
+    admin: manifest.admin ?? false,
+    settings: manifest.settings ?? [],
     homepage: repo.html_url,
     createdAt: repo.created_at,
     updatedAt: latest.date,
@@ -326,8 +360,12 @@ function toApp(repo, manifest, release, extra = {}) {
 
 function toHubLatest(release) {
   if (!release) return null;
-  const latest = toRelease(release, 'VitoolBoxSetup.exe');
-  return { version: latest.version, url: latest.url, asset: latest.asset, notesHtml: latest.notesHtml };
+  try {
+    const latest = toRelease(release, 'VitoolBoxSetup.exe');
+    return isRelease(latest) ? { version: latest.version, url: latest.url, asset: latest.asset, notesHtml: latest.notesHtml } : null;
+  } catch {
+    return null;
+  }
 }
 
 async function loadApp(repo) {
@@ -346,7 +384,7 @@ async function loadApp(repo) {
     if (error.status === 404) return null;
     throw error;
   }
-  return toApp(repo, manifest, release);
+  return readApp(() => toApp(repo, manifest, release));
 }
 
 async function fetchHubRelease() {
@@ -370,13 +408,15 @@ async function fetchPublished() {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const catalog = await response.json();
   if (catalog.version !== 1 || !Array.isArray(catalog.apps)) throw new Error('catalog');
-  const apps = catalog.apps.map((entry) => {
+  const apps = catalog.apps.map((entry) => readApp(() => {
     const releases = (entry.releases || []).filter((release) => !release.draft);
     return toApp(entry.repo, entry.manifest, releases[0], {
       readmeHtml: entry.readmeHtml || '',
       releaseList: releases.map((release) => toRelease(release, entry.manifest && entry.manifest.installer)),
     });
-  }).filter(Boolean);
+  })).filter(Boolean);
+  // Never all of them at once: the file is broken, not the apps.
+  if (!apps.length) throw new Error('catalog');
   return { apps, hubLatest: toHubLatest(catalog.hub), generated: Date.parse(catalog.generated) || 0 };
 }
 
@@ -400,7 +440,7 @@ async function fetchCatalog() {
     if (Date.now() - published.generated < STALE_DAYS * 86400000) return published;
   } catch { /* Not published or unreachable: ask the API. */ }
   try {
-    return withSavedExtras(await fetchFromApi(), published || readJson(CACHE_KEY, null));
+    return withSavedExtras(await fetchFromApi(), published || readCachedCatalog());
   } catch (error) {
     if (published) return published;
     throw error;
@@ -429,6 +469,24 @@ function writeSettings() {
   writeJson(SETTINGS_KEY, state.settings);
 }
 
+// The last catalog that worked, or null. One that can't be used is thrown away.
+function readCachedCatalog() {
+  const saved = readJson(CACHE_KEY, null);
+  if (!saved) return null;
+  const apps = Array.isArray(saved.apps) ? saved.apps.filter(isApp) : [];
+  if (!apps.length) {
+    discardCachedCatalog();
+    return null;
+  }
+  return { ...saved, apps, hubLatest: isRelease(saved.hubLatest) ? saved.hubLatest : null };
+}
+
+function discardCachedCatalog() {
+  try {
+    localStorage.removeItem(CACHE_KEY);
+  } catch { /* Storage unavailable: nothing was saved either. */ }
+}
+
 function applyCatalog(catalog) {
   const first = !state.apps.length;
   state.apps = catalog.apps;
@@ -445,17 +503,35 @@ function applyCatalog(catalog) {
 // Fetched on every start so new releases show up right away; the cached list
 // is shown meanwhile and kept when GitHub can't be reached.
 async function loadCatalog() {
-  const cached = readJson(CACHE_KEY, null);
-  if (cached && !state.apps.length) applyCatalog(cached);
+  let cached = readCachedCatalog();
+  if (cached && !state.apps.length) {
+    try {
+      applyCatalog(cached);
+    } catch {
+      cached = null;
+      state.apps = [];
+      state.hubLatest = null;
+      discardCachedCatalog();
+    }
+  }
 
   $('refresh').classList.add('spinning');
   try {
     const catalog = await fetchCatalog();
     await new Promise(whenIdle);
-    writeJson(CACHE_KEY, { ...catalog, time: Date.now() });
     state.notice = null;
     state.noticeUntil = null;
-    applyCatalog(catalog);
+    const previous = { apps: state.apps, hubLatest: state.hubLatest };
+    try {
+      applyCatalog(catalog);
+    } catch (error) {
+      Object.assign(state, previous);
+      renderCategories();
+      render();
+      throw error;
+    }
+    // Only once it has been shown: a saved one is the first thing used next time.
+    writeJson(CACHE_KEY, { ...catalog, time: Date.now() });
     state.catalogReady = true;
     maybeAutoUpdate();
   } catch (error) {
